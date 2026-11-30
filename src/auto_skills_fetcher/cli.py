@@ -1759,6 +1759,19 @@ def _cmd_bundle_delete(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ui(args: argparse.Namespace) -> int:
+    from .ui_server import serve
+
+    return serve(
+        host=args.host,
+        port=args.port,
+        open_browser=not args.no_open,
+        db=args.db,
+        packs_cfg=args.packs_config,
+        sources_cfg=args.sources_config,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="skillpack",
@@ -2107,6 +2120,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_b_del = bundle_sub.add_parser("delete", help="Delete a bundle.")
     p_b_del.add_argument("name")
     p_b_del.set_defaults(func=_cmd_bundle_delete)
+
+    p_ui = sub.add_parser("ui", help="Start the local web console (prints a URL with a one-time token).")
+    p_ui.add_argument("--port", type=int, default=8765, help="Port to listen on (default: 8765).")
+    p_ui.add_argument("--host", default="127.0.0.1", help="Interface to bind (default: 127.0.0.1 only).")
+    p_ui.add_argument("--no-open", action="store_true", help="Do not open a browser automatically.")
+    p_ui.set_defaults(func=_cmd_ui)
 
     return parser
 
