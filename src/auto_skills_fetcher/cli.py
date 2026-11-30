@@ -1499,6 +1499,84 @@ def _cmd_github_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def _mcp_bundles_or_error(args: argparse.Namespace) -> dict | None:
+    """Load bundles.yaml and validate --bundle; print available bundles and return None on error."""
+    from .mcp_server import load_bundles
+
+    bundles_path = Path(args.bundles_config)
+    if not bundles_path.exists():
+        print(f"Bundles config not found: {bundles_path}", file=sys.stderr)
+        return None
+    bundles = load_bundles(bundles_path)
+    bundle = getattr(args, "bundle", None)
+    if bundle is not None and bundle not in bundles:
+        available = ", ".join(sorted(bundles)) or "(none)"
+        print(f"Unknown bundle '{bundle}'. Available bundles: {available}", file=sys.stderr)
+        return None
+    return bundles
+
+
+def _cmd_mcp_serve(args: argparse.Namespace) -> int:
+    from .mcp_server import main as serve_main
+
+    return int(
+        serve_main(
+            [
+                "--bundle", args.bundle,
+                "--db", str(args.db),
+                "--packs-config", str(args.packs_config),
+                "--bundles-config", str(args.bundles_config),
+            ]
+        )
+    )
+
+
+def _print_mcp_status(action: str, bundle: str, status: dict[str, str]) -> int:
+    from .agent_mcp import server_name
+
+    print(f"{action} MCP server '{server_name(bundle)}':")
+    for agent, state in status.items():
+        print(f"  {agent}: {state}")
+    return 1 if any(v.startswith("failed") for v in status.values()) else 0
+
+
+def _cmd_mcp_install(args: argparse.Namespace) -> int:
+    from .agent_mcp import expand_agents, install
+
+    if _mcp_bundles_or_error(args) is None:
+        return 2
+    status = install(
+        args.bundle,
+        expand_agents(args.agent),
+        args.scope,
+        db=Path(args.db),
+        packs_cfg=Path(args.packs_config),
+        bundles_cfg=Path(args.bundles_config),
+    )
+    return _print_mcp_status("Install", args.bundle, status)
+
+
+def _cmd_mcp_uninstall(args: argparse.Namespace) -> int:
+    from .agent_mcp import expand_agents, uninstall
+
+    status = uninstall(args.bundle, expand_agents(args.agent), args.scope)
+    return _print_mcp_status("Uninstall", args.bundle, status)
+
+
+def _cmd_mcp_list(args: argparse.Namespace) -> int:
+    from .mcp_server import resolve_bundle_skills
+
+    bundles = _mcp_bundles_or_error(args)
+    if bundles is None:
+        return 2
+    packs_cfg = load_yaml_config(Path(args.packs_config))
+    for name, bundle in sorted(bundles.items()):
+        skills = resolve_bundle_skills(bundle, packs_cfg, Path(args.db))
+        desc = bundle.get("description", "") if isinstance(bundle, dict) else ""
+        print(f"{name}: {len(skills)} skill(s)" + (f" - {desc}" if desc else ""))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="skillpack",
@@ -1773,6 +1851,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_clean.add_argument("--scope", choices=["project", "global"], default="project")
     p_clean.add_argument("--project-root", default=".")
     p_clean.set_defaults(func=_cmd_clean)
+
+    p_mcp = sub.add_parser("mcp", help="Serve or install Skills-over-MCP bundles (claude/codex/agy).")
+    mcp_sub = p_mcp.add_subparsers(dest="mcp_command", required=True)
+    bundles_default = str(_resolve_default_path("config/bundles.yaml"))
+
+    p_mcp_serve = mcp_sub.add_parser("serve", help="Run a bundle as a stdio MCP server.")
+    p_mcp_serve.add_argument("--bundle", required=True, help="Bundle name from bundles.yaml.")
+    p_mcp_serve.add_argument("--bundles-config", default=bundles_default, help="Path to bundles.yaml.")
+    p_mcp_serve.set_defaults(func=_cmd_mcp_serve)
+
+    for action, func, help_text in (
+        ("install", _cmd_mcp_install, "Register skillpack-<bundle> MCP server via each agent's own CLI."),
+        ("uninstall", _cmd_mcp_uninstall, "Remove skillpack-<bundle> MCP server via each agent's own CLI."),
+    ):
+        p = mcp_sub.add_parser(action, help=help_text)
+        p.add_argument("--bundle", required=True, help="Bundle name from bundles.yaml.")
+        p.add_argument("--agent", choices=["claude", "codex", "agy", "all"], default="all")
+        p.add_argument(
+            "--scope",
+            choices=["user", "project"],
+            default="user",
+            help="Scope for claude (codex/agy always use their user config).",
+        )
+        p.add_argument("--bundles-config", default=bundles_default, help="Path to bundles.yaml.")
+        p.set_defaults(func=func)
+
+    p_mcp_list = mcp_sub.add_parser("list", help="List bundles and resolved skill counts.")
+    p_mcp_list.add_argument("--bundles-config", default=bundles_default, help="Path to bundles.yaml.")
+    p_mcp_list.set_defaults(func=_cmd_mcp_list)
 
     return parser
 
