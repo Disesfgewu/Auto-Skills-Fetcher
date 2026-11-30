@@ -459,6 +459,25 @@ class PackManager:
                 unmanaged.append(child.name)
         return unmanaged
 
+    def clean_managed(self) -> list[str]:
+        """Remove ONLY skillpack-managed skill folders, lockfile, and backups (preserves user skills)."""
+        if not self.lock_path.is_file():
+            return []
+        lock = self._read_lock()
+        removed: list[str] = []
+        for name in sorted(lock.get("skills", {}).keys()):
+            sdir = self.target_dir / name
+            if sdir.is_dir():
+                shutil.rmtree(sdir)
+                removed.append(name)
+        if self.backup_dir.is_dir():
+            shutil.rmtree(self.backup_dir)
+        self.lock_path.unlink(missing_ok=True)
+        # Remove target_dir only if completely empty
+        if self.target_dir.is_dir() and not any(self.target_dir.iterdir()):
+            self.target_dir.rmdir()
+        return removed
+
     @staticmethod
     def _copy_bundle(bundle_dir_raw: str | Path | None, dest_dir: Path) -> int:
         if not bundle_dir_raw:

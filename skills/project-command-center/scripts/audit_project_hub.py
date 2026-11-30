@@ -93,6 +93,7 @@ def audit_project_hub(hub_dir: Path, today: date | None = None) -> dict[str, Any
 
     # 2. Schedule, dependencies, and quality gate checks
     load_by_member: dict[str, float] = defaultdict(float)
+    open_tasks_by_member: dict[str, int] = defaultdict(int)
     for t in tasks:
         tid = str(t["id"])
         status = str(t.get("status", "todo"))
@@ -137,6 +138,7 @@ def audit_project_hub(hub_dir: Path, today: date | None = None) -> dict[str, Any
                 issues_amber.append(f"[UNASSIGNED] Active task {tid} has no assignee.")
             else:
                 load_by_member[assignee] += hours
+                open_tasks_by_member[assignee] += 1
                 if team and assignee not in team:
                     issues_amber.append(f"[UNKNOWN-OWNER] Task {tid} assigned to '{assignee}' not listed in team.yaml.")
 
@@ -191,7 +193,14 @@ def audit_project_hub(hub_dir: Path, today: date | None = None) -> dict[str, Any
                 f"[OVERLOAD] Member '{mid}' assigned {assigned}h open work vs {cap}h weekly capacity ({util}%)."
             )
         workload_summary.append(
-            {"member": mid, "role": member.get("role", ""), "open_hours": assigned, "weekly_capacity": cap, "utilization_pct": util}
+            {
+                "member": mid,
+                "role": member.get("role", ""),
+                "open_hours": assigned,
+                "open_tasks": open_tasks_by_member.get(mid, 0),
+                "weekly_capacity": cap,
+                "utilization_pct": util,
+            }
         )
 
     rag = "RED" if issues_red else ("AMBER" if issues_amber else "GREEN")

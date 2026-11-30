@@ -71,10 +71,10 @@ skillpack update --target ./.agents/skills --skill sprint-operations --incoming 
 # Roll back a skill to its previous backup
 skillpack rollback --target ./.agents/skills --skill sprint-operations
 
-# Launch interactive AI Assistants (agy / claude / codex) + live visual board for ALL 3 packs:
-skillpack launch --pack project-mgmt --agent agy --project-root . --open          # PM & Workforce Board
-skillpack launch --pack academic-research --agent claude --project-root . --open  # Research, Papers, Experiments & Ethics Board
-skillpack launch --pack exec-secretary-deck --agent codex --project-root . --open # Schedule, Decks & Approval Comms Board
+# Deterministic pack launch — fix your pack at startup, then switch Agent (agy/claude/codex), Model, and Effort live in browser!
+skillpack launch --pack project-mgmt
+skillpack launch --pack academic-research
+skillpack launch --pack exec-secretary-deck
 # Read-only GitHub PM sync (Issues, PRs, Milestones, CI) — STRICT NO PUSH UNTIL APPROVAL
 skillpack github-sync --project-root .
 ```

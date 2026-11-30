@@ -28,9 +28,23 @@ from .registry import SkillRegistry
 from .scorer import evaluate_skill
 from .security import scan_skill_security
 
-DEFAULT_DB = Path(".skillpack/registry.sqlite")
-DEFAULT_PACKS_CFG = Path("config/packs.yaml")
-DEFAULT_SOURCES_CFG = Path("config/sources.yaml")
+PACKAGE_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _resolve_default_path(rel_path: str) -> Path:
+    """Prefer a file in current working dir if present, otherwise fall back to package root."""
+    local = Path(rel_path)
+    if local.exists():
+        return local
+    pkg = PACKAGE_ROOT / rel_path
+    if pkg.exists() or rel_path.startswith(".skillpack/"):
+        return pkg
+    return local
+
+
+DEFAULT_DB = _resolve_default_path(".skillpack/registry.sqlite")
+DEFAULT_PACKS_CFG = _resolve_default_path("config/packs.yaml")
+DEFAULT_SOURCES_CFG = _resolve_default_path("config/sources.yaml")
 
 
 def _extract_script_texts(extra_files: dict[str, bytes]) -> dict[str, str]:
@@ -538,6 +552,19 @@ def _cmd_update(args: argparse.Namespace) -> int:
 def _cmd_rollback(args: argparse.Namespace) -> int:
     mgr = PackManager(args.target)
     print(mgr.rollback(args.skill))
+    return 0
+
+
+def _cmd_clean(args: argparse.Namespace) -> int:
+    targets = _resolve_cli_targets(args, default_all_agents=True)
+    total = 0
+    for label, target_path in targets:
+        mgr = PackManager(target_path)
+        removed = mgr.clean_managed()
+        total += len(removed)
+        print(f"[{label}] Removed {len(removed)} skillpack-managed skill(s) from {target_path} (user skills preserved).")
+    if total == 0:
+        print("No skillpack-managed skills found to remove.")
     return 0
 
 
@@ -1296,6 +1323,10 @@ def _cmd_dashboard(args: argparse.Namespace) -> int:
         "--host", args.host,
         "--port", str(args.port),
     ]
+    if args.model:
+        argv.extend(["--model", args.model])
+    if args.effort:
+        argv.extend(["--effort", args.effort])
     if args.codex_model:
         argv.extend(["--codex-model", args.codex_model])
     if args.open:
@@ -1306,20 +1337,25 @@ def _cmd_dashboard(args: argparse.Namespace) -> int:
 
 
 def _cmd_launch(args: argparse.Namespace) -> int:
-    """One-command interactive assistant launcher for PM, Academic Research, or Executive Secretary."""
+    """One-command interactive assistant launcher: keeps skills & hub strictly machine-local (zero repo pollution)."""
     import importlib.util
     import shutil
     import subprocess
     import threading
     import webbrowser
 
-    from .assistant_hubs import default_hub_dirname, init_hub_for_pack
+    from .assistant_hubs import default_local_hub_path, init_hub_for_pack
 
     project_root = Path(args.project_root).expanduser().resolve()
     project_root.mkdir(parents=True, exist_ok=True)
-    hub_dir = Path(args.hub) if args.hub else (project_root / default_hub_dirname(args.pack))
+    hub_dir = (
+        Path(args.hub).expanduser().resolve()
+        if args.hub
+        else default_local_hub_path(project_root, args.pack)
+    )
 
-    # 1. Assemble requested skill pack into the project's native skill dirs so agy/claude/codex load them
+    # 1. Assemble requested skill pack into machine-local GLOBAL skill dirs (~/.gemini/config/skills,
+    #    ~/.claude/skills, ~/.codex/skills) so skills NEVER pollute the target project repository!
     asm_ns = argparse.Namespace(
         db=args.db,
         packs_config=args.packs_config,
@@ -1327,16 +1363,16 @@ def _cmd_launch(args: argparse.Namespace) -> int:
         pack=args.pack,
         target=None,
         agent="all",
-        scope="project",
+        scope=args.scope,
         project_root=str(project_root),
         fetch=bool(args.fetch),
-        prune=bool(args.prune),
+        prune=True,
     )
     rc = _cmd_assemble(asm_ns)
     if rc != 0:
         return rc
 
-    # 2. Load dashboard/assistant module & initialize pack-specific hub if missing
+    # 2. Load dashboard/assistant module & initialize pack-specific hub locally under ~/.skillpack/workspaces/
     packs_cfg_path = Path(args.packs_config).resolve()
     repo_root = packs_cfg_path.parents[1] if packs_cfg_path.exists() else Path.cwd()
     script_path = repo_root / "skills" / "project-command-center" / "scripts" / "serve_dashboard.py"
@@ -1345,7 +1381,31 @@ def _cmd_launch(args: argparse.Namespace) -> int:
     dash_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(dash_mod)
 
-    if args.init_sample or not hub_dir.exists():
+    if args.init_sample:
+        init_hub_for_pack(args.pack, hub_dir, pm_initializer=dash_mod.init_sample_hub)
+    elif args.pack == "project-mgmt":
+        if not hub_dir.exists():
+            dash_mod.init_project_hub(hub_dir, project_root)
+        else:
+            # Automatically replace any stale Alice/Bob/Carol demo team.yaml with real Owner + Collaborators
+            from .github_pm import bootstrap_team_from_project, is_demo_team
+            import yaml as _yaml
+
+            team_file = hub_dir / "team.yaml"
+            existing_team = _yaml.safe_load(team_file.read_text(encoding="utf-8")) if team_file.is_file() else {}
+            if not isinstance(existing_team, dict) or is_demo_team(existing_team):
+                bootstrap_team_from_project(hub_dir, project_root, replace_demo=True)
+    elif args.pack == "academic-research":
+        from .academic_ops import init_academic_project_hub
+
+        if not hub_dir.exists():
+            init_academic_project_hub(hub_dir, project_root)
+    elif args.pack == "exec-secretary-deck":
+        from .assistant_hubs import init_secretary_project_hub
+
+        if not hub_dir.exists():
+            init_secretary_project_hub(hub_dir, project_root)
+    elif not hub_dir.exists():
         init_hub_for_pack(args.pack, hub_dir, pm_initializer=dash_mod.init_sample_hub)
 
     # 3a. Terminal interactive mode: start pack-specific visual board in background + launch interactive CLI
@@ -1361,44 +1421,74 @@ def _cmd_launch(args: argparse.Namespace) -> int:
             pack_name=args.pack,
             project_root=project_root,
             default_agent=args.agent,
+            default_model=args.model,
+            default_effort=args.effort,
+            default_exec_mode=args.exec_mode,
             codex_model=args.codex_model,
         )
         actual_port = srv.server_address[1]
         url = f"http://{args.host}:{actual_port}"
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         print(f"Visual Board [{args.pack}] running at {url} — launching interactive '{args.agent}' session...")
-        if args.open:
+        if not args.no_open:
             webbrowser.open(url)
         try:
-            cmd = [binary]
-            if args.agent == "codex" and args.codex_model:
-                cmd.extend(["-m", args.codex_model])
+            cmd = [binary, "--add-dir", str(hub_dir)]
+            chosen_model = args.model or (args.codex_model if args.agent == "codex" else None)
+            if chosen_model:
+                cmd.extend(["-m" if args.agent == "codex" else "--model", chosen_model])
+            if args.effort:
+                if args.agent == "codex":
+                    cmd.extend(["-c", f'model_reasoning_effort="{args.effort}"'])
+                else:
+                    cmd.extend(["--effort", args.effort])
             return int(subprocess.call(cmd, cwd=str(project_root)))
         finally:
             srv.shutdown()
             srv.server_close()
 
-    # 3b. Default: Launch Split-Screen Interactive Assistant Web UI powered by agy / claude / codex
-    dash_ns = argparse.Namespace(
-        packs_config=args.packs_config,
-        pack=args.pack,
-        hub=str(hub_dir),
-        project_root=str(project_root),
-        agent=args.agent,
-        codex_model=args.codex_model,
+    # 3b. Default: Launch Split-Screen Interactive Assistant Web UI (pack is deterministic; agent/model/effort switchable live)
+    srv = dash_mod.create_server(
+        hub_dir,
         host=args.host,
         port=args.port,
-        open=bool(args.open),
-        init_sample=False,
+        pack_name=args.pack,
+        project_root=project_root,
+        default_agent=args.agent,
+        default_model=args.model,
+        default_effort=args.effort,
+        default_exec_mode=args.exec_mode,
+        codex_model=args.codex_model,
     )
-    return _cmd_dashboard(dash_ns)
+    actual_port = srv.server_address[1]
+    url = f"http://{args.host}:{actual_port}"
+    print(f"Interactive Assistant [pack={args.pack} (locked, scope={args.scope})] running at {url}")
+    print(f"  Target project (untouched): {project_root}")
+    print(f"  Machine-local hub state:    {hub_dir}")
+    print("  Tip: Switch Agent (agy / claude / codex), Model, and Reasoning Effort live in the browser!")
+    print("Press Ctrl+C to stop.")
+    should_open = (not args.no_open) if hasattr(args, "no_open") else bool(args.open)
+    if should_open:
+        webbrowser.open(url)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nAssistant stopped.")
+    finally:
+        srv.server_close()
+    return 0
 
 
 def _cmd_github_sync(args: argparse.Namespace) -> int:
+    from .assistant_hubs import default_local_hub_path
     from .github_pm import sync_github_readonly
 
     project_root = Path(args.project_root).expanduser().resolve()
-    hub_dir = Path(args.hub) if args.hub else (project_root / "project-hub")
+    hub_dir = (
+        Path(args.hub).expanduser().resolve()
+        if args.hub
+        else default_local_hub_path(project_root, "project-mgmt")
+    )
     snap = sync_github_readonly(hub_dir, repo=args.repo, project_root=project_root)
     print(f"[READ-ONLY] Synced GitHub repo '{snap['repo']}' -> {hub_dir / 'github_snapshot.yaml'}")
     print(
@@ -1414,9 +1504,9 @@ def build_parser() -> argparse.ArgumentParser:
         prog="skillpack",
         description="Auto-Skills-Fetcher: crawl, score, recommend, and assemble AI Agent Skill packs.",
     )
-    parser.add_argument("--db", default=str(DEFAULT_DB), help="Path to SQLite registry.")
-    parser.add_argument("--packs-config", default=str(DEFAULT_PACKS_CFG), help="Path to packs.yaml.")
-    parser.add_argument("--sources-config", default=str(DEFAULT_SOURCES_CFG), help="Path to sources.yaml.")
+    parser.add_argument("--db", default=str(_resolve_default_path(".skillpack/registry.sqlite")), help="Path to SQLite registry.")
+    parser.add_argument("--packs-config", default=str(_resolve_default_path("config/packs.yaml")), help="Path to packs.yaml.")
+    parser.add_argument("--sources-config", default=str(_resolve_default_path("config/sources.yaml")), help="Path to sources.yaml.")
 
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1557,6 +1647,8 @@ def build_parser() -> argparse.ArgumentParser:
         default="agy",
         help="Default AI engine powering the interactive assistant (default: agy).",
     )
+    p_dash.add_argument("--model", help="Default model ID/alias for agy, claude, or codex.")
+    p_dash.add_argument("--effort", help="Default reasoning effort (low|medium|high|xhigh|max|ultra).")
     p_dash.add_argument("--codex-model", help="Optional model override for codex exec.")
     p_dash.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
     p_dash.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
@@ -1580,11 +1672,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="AI CLI engine to launch (agy, claude, or codex).",
     )
     p_launch.add_argument("--project-root", default=".", help="Target project workspace directory.")
-    p_launch.add_argument("--hub", help="Optional custom project-hub path (default: <project-root>/project-hub).")
+    p_launch.add_argument(
+        "--scope",
+        choices=["global", "project"],
+        default="global",
+        help="Where to install skills (default: global machine-local dirs, never polluting target project).",
+    )
+    p_launch.add_argument(
+        "--hub",
+        help="Optional custom hub path (default: machine-local ~/.skillpack/workspaces/<project>/<hub>).",
+    )
+    p_launch.add_argument("--model", help="Default model ID/alias for agy, claude, or codex.")
+    p_launch.add_argument("--effort", help="Default reasoning effort (low|medium|high|xhigh|max|ultra).")
+    p_launch.add_argument(
+        "--exec-mode",
+        choices=["safe", "local-exec", "yolo"],
+        default="safe",
+        help="Default execution permission mode (safe | local-exec | yolo); also switchable live in web UI.",
+    )
     p_launch.add_argument("--codex-model", help="Optional model override for codex.")
     p_launch.add_argument("--host", default="127.0.0.1")
     p_launch.add_argument("--port", type=int, default=8765)
-    p_launch.add_argument("--open", action="store_true", help="Open the interactive visual assistant in browser.")
+    p_launch.add_argument("--open", action="store_true", help="Open browser automatically (enabled by default).")
+    p_launch.add_argument("--no-open", action="store_true", help="Do not auto-open browser on startup.")
     p_launch.add_argument(
         "--terminal",
         action="store_true",
@@ -1653,6 +1763,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--target", required=True, help="Assembled pack directory.")
     p_rb.add_argument("--skill", required=True, help="Skill name to roll back.")
     p_rb.set_defaults(func=_cmd_rollback)
+
+    p_clean = sub.add_parser(
+        "clean",
+        help="Remove ONLY skillpack-managed skills from project or global agent dirs (preserves user skills).",
+    )
+    p_clean.add_argument("--target", help="Custom target directory to clean.")
+    p_clean.add_argument("--agent", choices=["agy", "claude", "codex", "all"], default="all")
+    p_clean.add_argument("--scope", choices=["project", "global"], default="project")
+    p_clean.add_argument("--project-root", default=".")
+    p_clean.set_defaults(func=_cmd_clean)
 
     return parser
 

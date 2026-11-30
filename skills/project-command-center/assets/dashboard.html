@@ -4,35 +4,48 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Auto-Skills-Fetcher — 互動式 AI 助手指揮中心</title>
+  <script src="https://cdn.jsdelivr.net/npm/marked@15/marked.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js" defer></script>
   <style>
     :root {
-      --bg: #0b1120;
+      --bg: #090e1a;
       --surface: #111827;
-      --surface-2: #1e293b;
-      --border: #273449;
+      --surface-2: #182234;
+      --surface-3: #1e293b;
+      --border: #263348;
+      --border-soft: rgba(148, 163, 184, 0.14);
       --text: #f1f5f9;
+      --text-soft: #cbd5e1;
       --muted: #94a3b8;
       --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
       --green: #22c55e;
       --amber: #f59e0b;
       --red: #ef4444;
       --purple: #a78bfa;
+      --shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Noto Sans TC", sans-serif;
-      background: var(--bg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+      background: radial-gradient(circle at top right, rgba(56, 189, 248, 0.06), transparent 40%), var(--bg);
       color: var(--text);
-      line-height: 1.5;
+      line-height: 1.6;
       height: 100vh;
       display: flex;
       flex-direction: column;
       overflow: hidden;
     }
+    ::-webkit-scrollbar { width: 7px; height: 7px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #334155; border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: #475569; }
+
     header {
-      background: rgba(11, 17, 32, 0.96);
+      background: rgba(11, 17, 32, 0.92);
+      backdrop-filter: blur(12px);
       border-bottom: 1px solid var(--border);
       padding: 10px 20px;
       display: flex;
@@ -43,15 +56,15 @@
       flex-shrink: 0;
     }
     .brand { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-    .brand h1 { margin: 0; font-size: 16px; font-weight: 700; }
+    .brand h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
     .brand .sub { font-size: 11px; color: var(--muted); }
     .pack-pill {
-      padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700;
-      background: rgba(167, 139, 250, 0.16); color: #c4b5fd; border: 1px solid rgba(167, 139, 250, 0.4);
+      padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
+      background: rgba(167, 139, 250, 0.14); color: #c4b5fd; border: 1px solid rgba(167, 139, 250, 0.35);
     }
-    .rag-badge { padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: 0.05em; }
-    .rag-GREEN { background: rgba(34, 197, 94, 0.18); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.45); }
-    .rag-AMBER { background: rgba(245, 158, 11, 0.18); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.45); }
+    .rag-badge { padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: 0.04em; }
+    .rag-GREEN { background: rgba(34, 197, 94, 0.16); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.45); }
+    .rag-AMBER { background: rgba(245, 158, 11, 0.16); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.45); }
     .rag-RED { background: rgba(239, 68, 68, 0.2); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.5); }
     .sync-pill {
       display: inline-flex; align-items: center; gap: 6px;
@@ -60,89 +73,206 @@
       padding: 4px 10px; border-radius: 999px;
     }
     .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .layout-group { display: inline-flex; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px; }
+    .layout-btn {
+      background: transparent; color: var(--muted); border: none; border-radius: 6px;
+      padding: 4px 9px; font-size: 11px; font-weight: 600; cursor: pointer;
+    }
+    .layout-btn.active { background: var(--accent-soft); color: var(--accent); }
 
+    /* Split-screen workspace with 3 layout modes */
     .workspace {
       display: grid;
-      grid-template-columns: minmax(0, 1.55fr) minmax(350px, 0.95fr);
+      grid-template-columns: minmax(0, 1.35fr) minmax(420px, 1.05fr);
       flex: 1;
       min-height: 0;
       overflow: hidden;
+      transition: grid-template-columns 0.2s ease;
     }
+    .workspace.mode-board { grid-template-columns: 1fr 0fr; }
+    .workspace.mode-board .chat-pane { display: none; }
+    .workspace.mode-chat { grid-template-columns: minmax(320px, 0.65fr) minmax(560px, 1.55fr); }
     @media (max-width: 980px) {
       body { height: auto; overflow: auto; }
-      .workspace { grid-template-columns: 1fr; overflow: visible; }
-      .chat-pane { height: 70vh; border-left: none; border-top: 1px solid var(--border); }
+      .workspace, .workspace.mode-chat { grid-template-columns: 1fr; overflow: visible; }
+      .chat-pane { height: 75vh; border-left: none; border-top: 1px solid var(--border); }
     }
-    .board-pane { overflow-y: auto; padding: 16px 20px 40px; min-height: 0; }
-    .chat-pane { display: flex; flex-direction: column; border-left: 1px solid var(--border); background: #0d1424; min-height: 0; }
-    .chat-header { padding: 12px 14px; border-bottom: 1px solid var(--border); background: var(--surface); display: flex; flex-direction: column; gap: 8px; }
+
+    .board-pane { overflow-y: auto; padding: 18px 22px 48px; min-height: 0; }
+    .chat-pane { display: flex; flex-direction: column; border-left: 1px solid var(--border); background: #0c1322; min-height: 0; }
+    .chat-header { padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--surface); display: flex; flex-direction: column; gap: 9px; }
     .chat-header-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
     .engine-pills { display: flex; gap: 6px; flex-wrap: wrap; }
     .engine-btn {
       background: var(--bg); color: var(--muted); border: 1px solid var(--border);
-      border-radius: 7px; padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+      border-radius: 8px; padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
+      transition: all 0.15s ease;
     }
-    .engine-btn.active { background: rgba(56, 189, 248, 0.16); color: var(--accent); border-color: var(--accent); }
-    .engine-btn:disabled { opacity: 0.4; cursor: not-allowed; }
-    .quick-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 14px; border-bottom: 1px solid var(--border); background: rgba(17, 24, 39, 0.6); }
-    .chip { background: var(--surface-2); color: #cbd5e1; border: 1px solid var(--border); border-radius: 999px; padding: 4px 10px; font-size: 11px; cursor: pointer; }
-    .chip:hover { border-color: var(--accent); color: var(--accent); }
-    .chat-messages { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
-    .msg { padding: 10px 12px; border-radius: 10px; font-size: 13px; white-space: pre-wrap; word-break: break-word; max-width: 95%; }
-    .msg-user { align-self: flex-end; background: rgba(56, 189, 248, 0.18); border: 1px solid rgba(56, 189, 248, 0.35); color: #e0f2fe; }
-    .msg-assistant { align-self: flex-start; background: var(--surface); border: 1px solid var(--border); color: var(--text); }
-    .msg-meta { font-size: 10px; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
-    .chat-input-area { padding: 10px 12px; border-top: 1px solid var(--border); background: var(--surface); display: flex; gap: 8px; align-items: flex-end; }
-    .chat-input-area textarea { flex: 1; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13px; font-family: inherit; resize: none; min-height: 42px; max-height: 120px; }
-    .send-btn { background: var(--accent); color: #082f49; border: none; border-radius: 8px; padding: 10px 14px; font-weight: 700; font-size: 13px; cursor: pointer; }
+    .engine-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--text); }
+    .engine-btn.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.2); }
+    .engine-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+    .control-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .control-label { font-size: 11px; color: var(--muted); min-width: 44px; font-weight: 600; }
+
+    .quick-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 9px 16px; border-bottom: 1px solid var(--border); background: rgba(17, 24, 39, 0.55); }
+    .chip {
+      background: var(--surface-2); color: var(--text-soft);
+      border: 1px solid var(--border); border-radius: 999px;
+      padding: 5px 11px; font-size: 11.5px; font-weight: 500; cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .chip:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+
+    .chat-messages { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+    .msg {
+      padding: 12px 15px;
+      border-radius: 12px;
+      font-size: 13.5px;
+      word-break: break-word;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+    }
+    .msg-user {
+      align-self: flex-end;
+      max-width: 88%;
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.2), rgba(14, 165, 233, 0.12));
+      border: 1px solid rgba(56, 189, 248, 0.38);
+      color: #e0f2fe;
+      white-space: pre-wrap;
+    }
+    .msg-assistant {
+      align-self: stretch;
+      max-width: 100%;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    .msg-header {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--border-soft);
+    }
+    .msg-meta { font-size: 11px; color: var(--muted); font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
+    .copy-btn {
+      background: transparent; color: var(--muted); border: 1px solid var(--border);
+      border-radius: 6px; padding: 2px 7px; font-size: 10.5px; cursor: pointer;
+    }
+    .copy-btn:hover { color: var(--accent); border-color: var(--accent); }
+
+    /* Rich GitHub-Flavored Markdown styling */
+    .md-body { font-size: 13.5px; line-height: 1.68; color: var(--text); }
+    .md-body > *:first-child { margin-top: 0; }
+    .md-body > *:last-child { margin-bottom: 0; }
+    .md-body h1 { font-size: 18px; margin: 16px 0 10px; padding-bottom: 6px; border-bottom: 1px solid var(--border); color: #f8fafc; }
+    .md-body h2 { font-size: 15.5px; margin: 16px 0 8px; padding-bottom: 4px; border-bottom: 1px solid var(--border-soft); color: #e2e8f0; }
+    .md-body h3 { font-size: 14px; margin: 12px 0 6px; color: #bae6fd; }
+    .md-body h4 { font-size: 13px; margin: 10px 0 4px; color: #cbd5e1; }
+    .md-body p { margin: 8px 0; }
+    .md-body ul, .md-body ol { margin: 6px 0 10px; padding-left: 22px; }
+    .md-body li { margin: 4px 0; }
+    .md-body strong { color: #f8fafc; font-weight: 700; }
+    .md-body hr { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
+    .md-body a { color: var(--accent); text-decoration: none; border-bottom: 1px dashed rgba(56, 189, 248, 0.45); }
+    .md-body a:hover { border-bottom-style: solid; }
+    .md-body blockquote {
+      margin: 10px 0; padding: 9px 14px;
+      border-left: 3px solid var(--accent);
+      background: rgba(56, 189, 248, 0.08);
+      border-radius: 0 8px 8px 0;
+      color: var(--text-soft);
+    }
+    .md-body code {
+      background: rgba(15, 23, 42, 0.9);
+      color: #7dd3fc;
+      padding: 1.5px 5px;
+      border-radius: 5px;
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      border: 1px solid rgba(148, 163, 184, 0.18);
+    }
+    .md-body pre {
+      background: #070c16;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 12px 14px;
+      overflow-x: auto;
+      margin: 10px 0;
+    }
+    .md-body pre code { background: transparent; border: none; padding: 0; color: #e2e8f0; font-size: 12px; }
+    .md-table-wrap { overflow-x: auto; margin: 10px 0; border: 1px solid var(--border); border-radius: 9px; }
+    .md-body table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin: 0; }
+    .md-body th { background: var(--surface-2); color: #e2e8f0; font-weight: 700; text-transform: none; font-size: 12px; padding: 8px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    .md-body td { padding: 8px 10px; border-bottom: 1px solid var(--border-soft); vertical-align: top; color: var(--text-soft); }
+    .md-body tr:last-child td { border-bottom: none; }
+    .md-body tbody tr:nth-child(even) { background: rgba(30, 41, 59, 0.35); }
+    .md-body tbody tr:hover { background: rgba(56, 189, 248, 0.06); }
+
+    .chat-input-area { padding: 12px 14px; border-top: 1px solid var(--border); background: var(--surface); display: flex; gap: 8px; align-items: flex-end; }
+    .chat-input-area textarea {
+      flex: 1; background: var(--bg); color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px 12px; font-size: 13.5px; font-family: inherit;
+      resize: none; min-height: 44px; max-height: 140px; outline: none;
+    }
+    .chat-input-area textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.15); }
+    .send-btn {
+      background: linear-gradient(135deg, #38bdf8, #0284c7); color: #062033;
+      border: none; border-radius: 10px; padding: 11px 16px;
+      font-weight: 700; font-size: 13px; cursor: pointer;
+    }
     .send-btn:disabled { opacity: 0.5; cursor: wait; }
 
-    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
-    .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 11px 13px; }
-    .kpi .label { font-size: 11px; color: var(--muted); }
-    .kpi .value { font-size: 22px; font-weight: 700; }
+    /* Visual Board styles */
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 13px 15px; box-shadow: var(--shadow); }
+    .kpi .label { font-size: 11px; color: var(--muted); font-weight: 600; }
+    .kpi .value { font-size: 24px; font-weight: 800; margin: 2px 0; }
     .kpi .hint { font-size: 11px; color: var(--muted); }
-    .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
-    .tab-btn { background: var(--surface); color: var(--muted); border: 1px solid var(--border); border-radius: 7px; padding: 6px 11px; font-size: 12px; font-weight: 600; cursor: pointer; }
-    .tab-btn.active { background: rgba(56, 189, 248, 0.15); color: var(--accent); border-color: var(--accent); }
+    .tabs { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 16px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+    .tab-btn {
+      background: var(--surface); color: var(--muted); border: 1px solid var(--border);
+      border-radius: 8px; padding: 7px 12px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .tab-btn:hover { color: var(--text); border-color: var(--accent); }
+    .tab-btn.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
     .panel { display: none; }
     .panel.active { display: block; }
-    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; }
-    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 12px; }
-    .card h2 { margin: 0 0 10px; font-size: 14px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .bar-track { width: 100%; height: 9px; background: var(--surface-2); border-radius: 999px; overflow: hidden; margin: 6px 0; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; margin-bottom: 14px; box-shadow: var(--shadow); }
+    .card h2 { margin: 0 0 12px; font-size: 14.5px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .bar-track { width: 100%; height: 9px; background: var(--surface-3); border-radius: 999px; overflow: hidden; margin: 7px 0; }
     .bar-fill { height: 100%; border-radius: 999px; transition: width 0.3s ease; }
     .fill-green { background: linear-gradient(90deg, #16a34a, #4ade80); }
     .fill-amber { background: linear-gradient(90deg, #d97706, #fbbf24); }
     .fill-red { background: linear-gradient(90deg, #dc2626, #f87171); }
     .fill-blue { background: linear-gradient(90deg, #0284c7, #38bdf8); }
-    .tag { display: inline-block; padding: 2px 7px; border-radius: 5px; font-size: 11px; font-weight: 600; margin-right: 4px; background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); }
-    .st-done, .st-passed, .st-ready, .st-included, .st-sent { background: rgba(34, 197, 94, 0.15); color: #4ade80; border-color: rgba(34, 197, 94, 0.35); }
+    .tag { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 600; margin-right: 4px; background: var(--surface-3); color: var(--text-soft); border: 1px solid var(--border); }
+    .st-done, .st-passed, .st-ready, .st-included, .st-sent, .st-executed { background: rgba(34, 197, 94, 0.15); color: #4ade80; border-color: rgba(34, 197, 94, 0.35); }
     .st-in_progress, .st-running, .st-drafting, .st-screened { background: rgba(56, 189, 248, 0.15); color: #38bdf8; border-color: rgba(56, 189, 248, 0.35); }
     .st-in_review, .st-visual_qa, .st-awaiting_approval, .st-warning { background: rgba(245, 158, 11, 0.16); color: #fbbf24; border-color: rgba(245, 158, 11, 0.4); }
-    .st-blocked, .st-needs_rework, .st-failed, .st-excluded, .st-P0 { background: rgba(239, 68, 68, 0.18); color: #f87171; border-color: rgba(239, 68, 68, 0.4); }
+    .st-blocked, .st-needs_rework, .st-failed, .st-excluded, .st-rejected, .st-P0 { background: rgba(239, 68, 68, 0.18); color: #f87171; border-color: rgba(239, 68, 68, 0.4); }
     .st-todo, .st-pending, .st-draft, .st-outline, .st-crawled, .st-P1 { background: rgba(148, 163, 184, 0.14); color: #cbd5e1; border-color: rgba(148, 163, 184, 0.3); }
-    .member-card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
-    .member-card.overload { border-color: rgba(239, 68, 68, 0.65); }
+    .member-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 15px; }
+    .member-card.overload { border-color: rgba(239, 68, 68, 0.65); box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.25); }
     .member-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
-    .task-row { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin-top: 7px; display: flex; flex-direction: column; gap: 5px; }
+    .task-row { background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px; padding: 9px 11px; margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
     .task-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
     .task-controls { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-    select { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 5px; padding: 2px 6px; font-size: 11px; }
-    .alert { padding: 8px 10px; border-radius: 7px; margin-bottom: 7px; font-size: 12px; }
+    select, input[type="text"] { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 3px 7px; font-size: 12px; }
+    .alert { padding: 9px 12px; border-radius: 8px; margin-bottom: 8px; font-size: 12.5px; }
     .alert-red { background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.45); color: #fecaca; }
     .alert-amber { background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.45); color: #fde68a; }
     .alert-green { background: rgba(34, 197, 94, 0.14); border: 1px solid rgba(34, 197, 94, 0.4); color: #bbf7d0; }
-    table { width: 100%; border-collapse: collapse; font-size: 12px; }
-    th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
-    th { color: var(--muted); font-size: 10px; text-transform: uppercase; }
-    .gantt-row { display: grid; grid-template-columns: 190px 1fr 78px; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 11px; }
-    .gantt-track { position: relative; height: 20px; background: var(--surface-2); border-radius: 5px; overflow: hidden; }
-    .gantt-bar { position: absolute; top: 3px; height: 14px; border-radius: 3px; font-size: 10px; padding: 0 5px; line-height: 14px; color: #fff; white-space: nowrap; overflow: hidden; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { text-align: left; padding: 8px 9px; border-bottom: 1px solid var(--border-soft); vertical-align: top; }
+    th { color: var(--muted); font-size: 11px; font-weight: 700; }
+    .gantt-row { display: grid; grid-template-columns: 195px 1fr 82px; gap: 8px; align-items: center; padding: 7px 0; border-bottom: 1px solid var(--border-soft); font-size: 12px; }
+    .gantt-track { position: relative; height: 22px; background: var(--surface-3); border-radius: 6px; overflow: hidden; }
+    .gantt-bar { position: absolute; top: 3px; height: 16px; border-radius: 4px; font-size: 10px; padding: 0 6px; line-height: 16px; color: #fff; white-space: nowrap; overflow: hidden; }
     .gantt-today { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--red); z-index: 2; }
-    pre.doc-box { white-space: pre-wrap; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 12px; font-size: 12px; color: #cbd5e1; max-height: 440px; overflow: auto; }
-    .mermaid-wrap { background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow: auto; margin-bottom: 10px; }
-    .filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center; }
+    .doc-rendered { background: #0c1322; border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; max-height: 540px; overflow-y: auto; }
+    .mermaid-wrap { background: #0f172a; border: 1px solid var(--border); border-radius: 10px; padding: 14px; overflow: auto; margin-bottom: 12px; text-align: center; }
+    .thinking-dots::after { content: '...'; animation: blink 1.2s infinite; }
+    @keyframes blink { 0%, 100% { opacity: 0.2; } 50% { opacity: 1; } }
   </style>
 </head>
 <body>
@@ -152,17 +282,22 @@
         <h1 id="project-title">Interactive Assistant</h1>
         <div class="sub" id="hub-path">Loading workspace...</div>
       </div>
-      <span id="pack-pill" class="pack-pill">project-mgmt</span>
+      <span id="pack-pill" class="pack-pill" title="技能包於啟動時固定鎖定，確保環境確定性">🔒 project-mgmt</span>
       <span id="rag-badge" class="rag-badge rag-GREEN">GREEN</span>
     </div>
-    <div style="display:flex; gap:8px; align-items:center;">
+    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+      <div class="layout-group" title="切換視窗比例">
+        <button class="layout-btn active" data-layout="split" onclick="setLayout('split')">◫ 雙欄</button>
+        <button class="layout-btn" data-layout="chat" onclick="setLayout('chat')">◨ 寬對話</button>
+        <button class="layout-btn" data-layout="board" onclick="setLayout('board')">◧ 全看板</button>
+      </div>
       <span class="sync-pill"><span class="dot"></span><span id="sync-status">Live sync</span></span>
-      <button class="tab-btn" onclick="refreshState(true)">重新整理</button>
+      <button class="tab-btn" style="padding:5px 10px;" onclick="refreshState(true)">重新整理</button>
     </div>
   </header>
 
-  <div class="workspace">
-    <!-- LEFT: DYNAMIC VISUAL BOARD (ADAPTS TO PM / ACADEMIC / SECRETARY PACK) -->
+  <div class="workspace" id="workspace">
+    <!-- LEFT: DYNAMIC VISUAL BOARD -->
     <div class="board-pane">
       <section class="kpi-grid" id="kpi-grid"></section>
       <div class="tabs" id="tabs-bar"></div>
@@ -173,24 +308,37 @@
     <aside class="chat-pane">
       <div class="chat-header">
         <div class="chat-header-top">
-          <strong style="font-size:14px;" id="assistant-title">🤖 互動式 AI 助手</strong>
-          <button class="tab-btn" style="padding:3px 8px;font-size:11px;" onclick="resetChat()">新對話</button>
+          <strong style="font-size:14.5px;" id="assistant-title">🤖 互動式 AI 助手</strong>
+          <button class="tab-btn" style="padding:3px 9px;font-size:11px;" onclick="resetChat()">🧹 新對話</button>
         </div>
         <div class="engine-pills">
           <button class="engine-btn" data-agent="agy" onclick="selectAgent('agy')">⚡ Antigravity (agy)</button>
           <button class="engine-btn" data-agent="claude" onclick="selectAgent('claude')">🟣 Claude Code</button>
           <button class="engine-btn" data-agent="codex" onclick="selectAgent('codex')">🟢 Codex</button>
         </div>
+        <div class="control-row">
+          <span class="control-label">Model</span>
+          <select id="model-select" onchange="onModelChange()" style="flex:1;min-width:150px;padding:4px 7px;"></select>
+          <button class="tab-btn" title="重新偵測本機訂閱模型清單" style="padding:3px 8px;font-size:11px;" onclick="refreshModels()">🔄</button>
+        </div>
+        <div class="control-row">
+          <span class="control-label">Effort</span>
+          <select id="effort-select" onchange="onEffortChange()" style="width:120px;padding:4px 7px;"></select>
+          <input type="text" id="model-custom" placeholder="或手動輸入自訂 model ID" onchange="onCustomModelChange()" style="flex:1;min-width:120px;padding:4px 7px;font-size:11.5px;" />
+        </div>
+        <div class="control-row">
+          <span class="control-label">權限</span>
+          <select id="exec-mode-select" onchange="onExecModeChange()" style="flex:1;padding:4px 7px;" title="控制 AI 助手是否可直接執行本機指令（任何模式皆嚴禁自動 git push）">
+            <option value="safe">🛡️ 安全模式（檔案＋網路查證；指令進審批佇列問我）</option>
+            <option value="local-exec">⚡ 本機執行（放行 Bash/實驗/pdftotext，硬擋 git push）</option>
+            <option value="yolo">🔓 完全放行（--dangerously-skip-permissions / 連網實驗）</option>
+          </select>
+        </div>
       </div>
 
       <div class="quick-chips" id="quick-chips"></div>
 
-      <div class="chat-messages" id="chat-messages">
-        <div class="msg msg-assistant">
-          <div class="msg-meta">系統提示</div>
-          已連接本機 CLI 引擎！可隨時切換 <strong>Antigravity (agy)</strong>、<strong>Claude Code</strong> 或 <strong>Codex</strong> 下指令，助手更新工作區檔案後，左側視覺化看板會即時刷新。
-        </div>
-      </div>
+      <div class="chat-messages" id="chat-messages"></div>
 
       <div class="chat-input-area">
         <textarea id="chat-input" placeholder="直接對助手下指令（Enter 送出，Shift+Enter 換行）..." onkeydown="handleChatKey(event)"></textarea>
@@ -202,11 +350,20 @@
   <script>
     let STATE = null;
     let ACTIVE_AGENT = 'agy';
+    let EXEC_MODE = 'safe';
+    let MODELS_BY_AGENT = { agy: '', claude: '', codex: '' };
+    let EFFORTS_BY_AGENT = { agy: '', claude: '', codex: 'medium' };
+    let AVAILABLE_MODELS = { agy: [], claude: [], codex: [] };
     let ACTIVE_TAB = null;
     let SENDING = false;
+    let AUTOPILOT_RUNNING = false;
+    let AUTOPILOT_ABORT = false;
+    let AUTOPILOT_STATUS = '';
+    let AUTOPILOT_TOPIC = '';
     let LAST_PACK = '';
     let LAST_MERMAID_SRC = '';
     let LAST_MSG_COUNT = -1;
+    let RAW_MSG_CACHE = [];
 
     const PACK_CONFIG = {
       'project-mgmt': {
@@ -226,18 +383,19 @@
         ]
       },
       'academic-research': {
-        label: '🎓 學術研究助手',
+        label: '🎓 個人學術研究助手',
         tabs: [
-          { id: 't1', label: '📈 研究進度與實驗測試' },
+          { id: 't1', label: '🧭 研究流程、Skills 分工與實驗' },
           { id: 't2', label: '📚 論文庫與文獻爬取' },
           { id: 't3', label: '🛡️ 學術倫理與引文稽核' },
-          { id: 't4', label: '📝 研究計劃書與流程圖' }
+          { id: 't4', label: '📝 研究計劃書與流程圖' },
+          { id: 't5', label: '🐙 GitHub 同步與對外審批' }
         ],
         chips: [
-          { label: '📈 健檢研究進度', prompt: '請根據 research-hub/ 盤點目前各研究階段里程碑、實驗進度與逾期風險，並建議下一步行動。' },
-          { label: '📥 整理／擴充文獻庫', prompt: '請檢查 papers.yaml 目前收錄與篩選狀態，指出尚未完成 DOI/arXiv 查核的論文並整理 PRISMA 文獻缺口。' },
-          { label: '🧪 分析實驗與基準測試', prompt: '請分析 experiments.yaml 的基準測試數據、vs Baseline 提升幅度與可重現性設定，建議下一組消融或對照實驗。' },
-          { label: '🛡️ 檢查學術倫理與引文', prompt: '請依據 ethics_audit.yaml 執行學術倫理、原創性/抄襲風險、資料爬取合規與引文真實性稽核。' }
+          { label: '⚡ 依 Skills 推進下一步', prompt: '請作為我的個人學術研究助手，依據目前六階段研究流程（S1..S6），明確套用對應已安裝的 academic-research skills 推進目前階段、更新 research-hub/ 並整理需要我拍板的決策點。' },
+          { label: '📥 文獻爬取與 PRISMA 篩選', prompt: '請套用 paper-lookup、literature-review 與 citation-management 技能，檢查 papers.yaml 目前文獻覆蓋度與缺口，補充關鍵檢索詞並建議 PRISMA 篩選決策。' },
+          { label: '🧪 實驗設計與基準分析', prompt: '請套用 experimental-design、baseline-runner、ml-experiment-tracker 與 statistical-analysis 技能，檢視 experiments.yaml 的基準測試、消融設計與可重現性，規劃下一組實驗並標記由助手執行或待我確認。' },
+          { label: '🛡️ 倫理、原創性與模擬審稿', prompt: '請套用 plagiarism-detection-guide、scientific-critical-thinking 與 peer-review 技能，稽核 ethics_audit.yaml 與現有稿件／報告，指出引文、原創性與方法論風險。' }
         ]
       },
       'exec-secretary-deck': {
@@ -258,35 +416,154 @@
     };
 
     function esc(s) {
-      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':"&quot;","'":'&#39;' }[c]));
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+    }
+
+    function setLayout(mode) {
+      const ws = document.getElementById('workspace');
+      ws.classList.remove('mode-board', 'mode-chat');
+      if (mode === 'board') ws.classList.add('mode-board');
+      if (mode === 'chat') ws.classList.add('mode-chat');
+      document.querySelectorAll('.layout-btn').forEach(b => b.classList.toggle('active', b.dataset.layout === mode));
+    }
+
+    /* Compile GitHub-Flavored Markdown cleanly (uses marked + DOMPurify, with safe offline fallback) */
+    function renderMarkdown(mdText) {
+      const raw = String(mdText ?? '');
+      if (!raw.trim()) return '';
+      if (window.marked) {
+        try {
+          window.marked.setOptions({ gfm: true, breaks: true });
+          let html = window.marked.parse(raw);
+          if (window.DOMPurify) {
+            html = window.DOMPurify.sanitize(html, {
+              ADD_ATTR: ['target', 'rel'],
+              ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|file):|[^a-z]|[a-z+.-]+(?:[^a-z+.\-:]|$))/i
+            });
+          }
+          // Wrap tables in scrollable containers & open links cleanly
+          html = html
+            .replace(/<table>/g, '<div class="md-table-wrap"><table>')
+            .replace(/<\/table>/g, '</table></div>')
+            .replace(/<a href="/g, '<a target="_blank" rel="noopener noreferrer" href="');
+          return html;
+        } catch (_) {}
+      }
+      // Lightweight offline fallback if CDN is unreachable
+      return esc(raw)
+        .replace(/^### (.+)$/gm, '<h3>$1</h3>')
+        .replace(/^## (.+)$/gm, '<h2>$1</h2>')
+        .replace(/^# (.+)$/gm, '<h1>$1</h1>')
+        .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+        .replace(/`([^`]+)`/g, '<code>$1</code>')
+        .replace(/\n/g, '<br/>');
+    }
+
+    function renderMermaidInside(container) {
+      if (!container || !window.mermaid) return;
+      // Convert marked's <pre><code class="language-mermaid"> blocks into renderable mermaid divs
+      container.querySelectorAll('pre > code.language-mermaid').forEach((codeEl) => {
+        const pre = codeEl.parentElement;
+        const wrap = document.createElement('div');
+        wrap.className = 'mermaid-wrap';
+        const div = document.createElement('div');
+        div.className = 'mermaid';
+        div.textContent = codeEl.textContent || '';
+        wrap.appendChild(div);
+        pre.replaceWith(wrap);
+      });
+      const nodes = container.querySelectorAll('.mermaid:not([data-processed])');
+      if (nodes.length) {
+        try {
+          window.mermaid.initialize({ startOnLoad: false, theme: 'dark' });
+          window.mermaid.run({ nodes });
+        } catch (_) {}
+      }
+    }
+
+    async function copyMessage(idx) {
+      const text = RAW_MSG_CACHE[idx] || '';
+      try {
+        await navigator.clipboard.writeText(text);
+        const btn = document.getElementById('copy-btn-' + idx);
+        if (btn) { btn.textContent = '✅ 已複製'; setTimeout(() => { btn.textContent = '📋 複製'; }, 1600); }
+      } catch (_) {}
     }
 
     function switchTab(id) {
       ACTIVE_TAB = id;
       document.querySelectorAll('.tab-btn[data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === id));
       document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + id));
-      if (id === 't4') renderMermaid();
+      if (id === 't4') renderMermaidInside(document.getElementById('panel-t4'));
+    }
+
+    function renderEffortPicker() {
+      const esel = document.getElementById('effort-select');
+      if (!esel) return;
+      const list = AVAILABLE_MODELS[ACTIVE_AGENT] || [];
+      const curModel = MODELS_BY_AGENT[ACTIVE_AGENT] ?? '';
+      const entry = list.find(m => m.id === curModel);
+      const supported = (entry && entry.efforts && entry.efforts.length) ? entry.efforts : ['low', 'medium', 'high', 'xhigh', 'max'];
+      const curEffort = EFFORTS_BY_AGENT[ACTIVE_AGENT] ?? '';
+      esel.innerHTML = '<option value="">預設 (Default)</option>' + supported.map(ef => `<option value="${esc(ef)}">${esc(ef)}</option>`).join('');
+      esel.value = supported.includes(curEffort) ? curEffort : '';
+    }
+
+    function renderModelPicker() {
+      const sel = document.getElementById('model-select');
+      const custom = document.getElementById('model-custom');
+      if (!sel) return;
+      const list = AVAILABLE_MODELS[ACTIVE_AGENT] || [{ id: '', label: '預設模型 (Default)', efforts: ['low','medium','high','xhigh','max'] }];
+      const cur = MODELS_BY_AGENT[ACTIVE_AGENT] ?? '';
+      sel.innerHTML = list.map(m => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
+      if (list.some(m => m.id === cur)) { sel.value = cur; if (custom) custom.value = ''; }
+      else if (cur && custom) { custom.value = cur; }
+      renderEffortPicker();
+    }
+
+    function onModelChange() {
+      const sel = document.getElementById('model-select');
+      const custom = document.getElementById('model-custom');
+      if (custom) custom.value = '';
+      MODELS_BY_AGENT[ACTIVE_AGENT] = sel ? sel.value : '';
+      renderEffortPicker();
+    }
+    function onEffortChange() {
+      const esel = document.getElementById('effort-select');
+      EFFORTS_BY_AGENT[ACTIVE_AGENT] = esel ? esel.value : '';
+    }
+    function onExecModeChange() {
+      const sel = document.getElementById('exec-mode-select');
+      if (!sel) return;
+      if (sel.value === 'yolo' && !confirm('確定切換至「🔓 完全放行 (--dangerously-skip-permissions)」？\n助手將可直接執行本機與連網指令（系統仍維持禁止自動 git push 規則）。')) {
+        sel.value = EXEC_MODE;
+        return;
+      }
+      EXEC_MODE = sel.value;
+    }
+    function onCustomModelChange() {
+      const custom = document.getElementById('model-custom');
+      if (custom && custom.value.trim()) {
+        MODELS_BY_AGENT[ACTIVE_AGENT] = custom.value.trim();
+        renderEffortPicker();
+      }
+    }
+    async function refreshModels() {
+      const res = await fetch('/api/models/refresh', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.available_models) { AVAILABLE_MODELS = data.available_models; renderModelPicker(); }
+      }
     }
 
     function selectAgent(agent) {
       ACTIVE_AGENT = agent;
       document.querySelectorAll('.engine-btn').forEach(b => b.classList.toggle('active', b.dataset.agent === agent));
+      renderModelPicker();
     }
-
-    function handleChatKey(e) {
-      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
-    }
-
-    function quickAsk(text) {
-      document.getElementById('chat-input').value = text;
-      sendChat();
-    }
-
-    async function resetChat() {
-      await fetch('/api/chat/reset', { method: 'POST' });
-      LAST_MSG_COUNT = -1;
-      await refreshState(true);
-    }
+    function handleChatKey(e) { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); } }
+    function quickAsk(text) { document.getElementById('chat-input').value = text; sendChat(); }
+    async function resetChat() { await fetch('/api/chat/reset', { method: 'POST' }); LAST_MSG_COUNT = -1; await refreshState(true); }
 
     async function sendChat() {
       if (SENDING) return;
@@ -298,18 +575,31 @@
       const btn = document.getElementById('send-btn');
       btn.disabled = true; btn.textContent = '思考中...';
 
+      const activeModel = MODELS_BY_AGENT[ACTIVE_AGENT] || '';
+      const activeEffort = EFFORTS_BY_AGENT[ACTIVE_AGENT] || '';
+      const modeBadge = EXEC_MODE === 'yolo' ? ' 🔓' : (EXEC_MODE === 'local-exec' ? ' ⚡' : '');
+      const modelTag = (activeModel ? ' · ' + activeModel : '') + (activeEffort ? ' [' + activeEffort + ']' : '') + modeBadge;
       const box = document.getElementById('chat-messages');
       box.insertAdjacentHTML('beforeend', `
-        <div class="msg msg-user"><div class="msg-meta">你 -> ${esc(ACTIVE_AGENT)}</div>${esc(text)}</div>
-        <div class="msg msg-assistant" id="pending-msg"><div class="msg-meta">🤖 ${esc(ACTIVE_AGENT)} 執行中...</div>正在分析工作區並處理你的指示，請稍候...</div>
+        <div class="msg msg-user"><div class="msg-meta" style="margin-bottom:4px;">你 → ${esc(ACTIVE_AGENT + modelTag)}</div>${esc(text)}</div>
+        <div class="msg msg-assistant" id="pending-msg">
+          <div class="msg-header"><span class="msg-meta">🤖 ${esc(ACTIVE_AGENT + modelTag)} 執行中</span><span class="msg-meta" id="pending-timer" style="font-variant-numeric:tabular-nums;">00:00</span></div>
+          <div class="thinking-dots" style="color:var(--muted);font-size:13px;">正在讀取工作區並深度分析處理你的指示</div>
+        </div>
       `);
       box.scrollTop = box.scrollHeight;
+      const startedAt = Date.now();
+      const timerId = setInterval(() => {
+        const el = document.getElementById('pending-timer');
+        if (!el) return;
+        const sec = Math.floor((Date.now() - startedAt) / 1000);
+        el.textContent = String(Math.floor(sec / 60)).padStart(2, '0') + ':' + String(sec % 60).padStart(2, '0');
+      }, 1000);
 
       try {
         const res = await fetch('/api/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message: text, agent: ACTIVE_AGENT })
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message: text, agent: ACTIVE_AGENT, model: activeModel, effort: activeEffort, exec_mode: EXEC_MODE })
         });
         const data = await res.json();
         const pending = document.getElementById('pending-msg');
@@ -328,36 +618,26 @@
         const pending = document.getElementById('pending-msg');
         if (pending) pending.textContent = '請求失敗: ' + err.message;
       } finally {
+        clearInterval(timerId);
         SENDING = false; btn.disabled = false; btn.textContent = '送出';
       }
     }
 
     async function updateTaskField(taskId, patch) {
-      const res = await fetch('/api/tasks/update', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ task_id: taskId, ...patch })
-      });
+      const res = await fetch('/api/tasks/update', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ task_id: taskId, ...patch }) });
       if (res.ok) await refreshState(true);
     }
-
     async function updatePackItem(kind, id, patch) {
-      const res = await fetch('/api/items/update', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ kind, id, ...patch })
-      });
+      const res = await fetch('/api/items/update', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind, id, ...patch }) });
       if (res.ok) await refreshState(true);
     }
-
     async function syncGitHubReadonly() {
       const repoInput = document.getElementById('gh-repo-input');
       const repo = repoInput ? repoInput.value.trim() : '';
       const btn = document.getElementById('gh-sync-btn');
       if (btn) { btn.disabled = true; btn.textContent = '唯讀同步中...'; }
       try {
-        const res = await fetch('/api/github/sync', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ repo })
-        });
+        const res = await fetch('/api/github/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repo }) });
         const data = await res.json();
         if (!data.ok) alert('GitHub 唯讀同步失敗: ' + (data.error || 'unknown'));
         await refreshState(true);
@@ -365,25 +645,144 @@
         if (btn) { btn.disabled = false; btn.textContent = '🔄 唯讀同步 GitHub'; }
       }
     }
-
     async function approveGitHubProposal(pid, title) {
       if (!confirm(`確認核准並執行 GitHub 操作 [${pid}]：${title}？\n（註：git push 永遠不會自動執行）`)) return;
-      const res = await fetch('/api/github/approve', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ proposal_id: pid, explicit_approval: true })
-      });
+      const res = await fetch('/api/github/approve', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ proposal_id: pid, explicit_approval: true }) });
       const data = await res.json();
       if (!data.ok) alert('執行失敗: ' + (data.error || 'unknown'));
       else if (data.message) alert(data.message);
       await refreshState(true);
     }
-
     async function rejectGitHubProposal(pid) {
-      await fetch('/api/github/reject', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ proposal_id: pid })
-      });
+      await fetch('/api/github/reject', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ proposal_id: pid }) });
       await refreshState(true);
+    }
+
+    async function academicScanLocal() {
+      const btn = document.getElementById('acad-scan-btn');
+      if (btn) { btn.disabled = true; btn.textContent = '掃描中...'; }
+      try {
+        const res = await fetch('/api/academic/scan-local', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const data = await res.json();
+        if (!data.ok) alert('掃描失敗: ' + (data.error || 'unknown'));
+        await refreshState(true);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '📂 掃描專案 .bib／引文'; }
+      }
+    }
+    async function academicCrawlPapers() {
+      const inp = document.getElementById('acad-crawl-input');
+      const query = inp ? inp.value.trim() : '';
+      if (!query) { alert('請先輸入論文檢索關鍵字'); return; }
+      const btn = document.getElementById('acad-crawl-btn');
+      if (btn) { btn.disabled = true; btn.textContent = '爬取中...'; }
+      try {
+        const res = await fetch('/api/academic/crawl', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query, max_results: 6 }) });
+        const data = await res.json();
+        if (!data.ok) alert('論文爬取失敗: ' + (data.error || 'unknown'));
+        await refreshState(true);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '🔎 arXiv / OpenAlex 爬取'; }
+      }
+    }
+    async function academicVerifyCitations() {
+      const btn = document.getElementById('acad-verify-btn');
+      if (btn) { btn.disabled = true; btn.textContent = '查核中...'; }
+      try {
+        const res = await fetch('/api/academic/verify-citations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const data = await res.json();
+        if (!data.ok) alert('引文查核失敗: ' + (data.error || 'unknown'));
+        await refreshState(true);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '✅ DOI / arXiv 線上查核'; }
+      }
+    }
+    function stopAutopilot() {
+      AUTOPILOT_ABORT = true;
+      AUTOPILOT_STATUS = '⏹ 已送出停止訊號（本階段完成後即暫停）';
+      const stEl = document.getElementById('autopilot-status');
+      if (stEl) stEl.textContent = AUTOPILOT_STATUS;
+    }
+
+    async function runResearchAutopilot(maxStageOrder) {
+      if (AUTOPILOT_RUNNING || SENDING) {
+        alert('目前已有任務執行中，請稍候完成或按停止。');
+        return;
+      }
+      const plan = (STATE && STATE.autopilot_plan) ? STATE.autopilot_plan : [];
+      if (!plan.length) { alert('找不到研究自動試跑流程設定。'); return; }
+
+      // Recommend local-exec so S2 PDF/TeX parsing & S4 real pilot experiments actually execute
+      if (EXEC_MODE === 'safe') {
+        if (confirm('全流程自動試跑需要執行文獻解析與前導實驗腳本。\n是否自動切換為「⚡ 本機執行（放行 Bash/實驗，硬擋 git push）」？\n（按「取消」則維持安全模式僅做規劃與網路查證）')) {
+          EXEC_MODE = 'local-exec';
+          const es = document.getElementById('exec-mode-select');
+          if (es) es.value = 'local-exec';
+        }
+      }
+
+      const topicInput = document.getElementById('autopilot-topic');
+      const topic = topicInput ? topicInput.value.trim() : '';
+      const stages = plan.filter(s => (s.order || 0) <= maxStageOrder);
+
+      AUTOPILOT_RUNNING = true;
+      AUTOPILOT_ABORT = false;
+      const runBtn5 = document.getElementById('autopilot-s5-btn');
+      const runBtn6 = document.getElementById('autopilot-s6-btn');
+      const stopBtn = document.getElementById('autopilot-stop-btn');
+      if (runBtn5) runBtn5.disabled = true;
+      if (runBtn6) runBtn6.disabled = true;
+      if (stopBtn) stopBtn.style.display = 'inline-block';
+
+      try {
+        for (let i = 0; i < stages.length; i++) {
+          if (AUTOPILOT_ABORT) break;
+          const st = stages[i];
+          AUTOPILOT_STATUS = `🚀 自動試跑中（${i + 1}/${stages.length}）：${st.title}`;
+          const stEl = document.getElementById('autopilot-status');
+          if (stEl) stEl.textContent = AUTOPILOT_STATUS;
+
+          const topicPrefix = topic ? `【本次試跑主題／方向】${topic}\n` : '';
+          document.getElementById('chat-input').value = topicPrefix + st.prompt;
+          await sendChat();
+
+          // After S2 literature crawl, automatically run read-only batch DOI/arXiv verification
+          if (st.stage === 'literature' && !AUTOPILOT_ABORT) {
+            AUTOPILOT_STATUS = '✅ S2 完成，正在自動批次查核 DOI / arXiv 引文...';
+            const stEl2 = document.getElementById('autopilot-status');
+            if (stEl2) stEl2.textContent = AUTOPILOT_STATUS;
+            try {
+              await fetch('/api/academic/verify-citations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+              await refreshState(true);
+            } catch (_) {}
+          }
+        }
+        AUTOPILOT_STATUS = AUTOPILOT_ABORT
+          ? '⏹ 自動試跑已於階段邊界暫停（已完成之階段皆已寫入 research-hub/）。'
+          : `✅ 全流程試跑完成（S1→S${maxStageOrder}）！請至「📝 研究計劃書與論文初稿」查看有沒有料判定與初稿。`;
+      } finally {
+        AUTOPILOT_RUNNING = false;
+        AUTOPILOT_ABORT = false;
+        if (runBtn5) runBtn5.disabled = false;
+        if (runBtn6) runBtn6.disabled = false;
+        if (stopBtn) stopBtn.style.display = 'none';
+        const stEl = document.getElementById('autopilot-status');
+        if (stEl) stEl.textContent = AUTOPILOT_STATUS;
+        await refreshState(true);
+      }
+    }
+
+    function runStageWithSkills(stageTitle, skillsCsv, executor, exitGate, mode) {
+      const execLabel = executor === 'me' ? '由我本人主導、助手提供草稿與查核支援' : (executor === 'review_needed' ? '產出待我審核確認' : '交由個人研究助手依 Skills 主動執行');
+      if (mode === 'delegate') {
+        quickAsk(
+          `請針對研究階段【${stageTitle}】（模式：${execLabel}），把此階段的工作細分到已安裝的各個 Skills [${skillsCsv}] 各自負責的操作步驟與檢查清單（退出閘門：${exitGate}），更新 research-hub/progress.yaml；任何需要以我名義對外的草稿或 GitHub 操作，請先寫入 pending_github_actions.yaml 等我核准（嚴禁直接推送）。`
+        );
+      } else {
+        quickAsk(
+          `請立即作為我的個人研究助手，套用已安裝技能 [${skillsCsv}] 推進研究階段【${stageTitle}】（模式：${execLabel}），檢查專案真實文件並滿足階段閘門「${exitGate}」，直接更新 research-hub/ 對應檔案，並清楚列出需要我拍板的事項與下一輪持續研究步驟。`
+        );
+      }
     }
 
     async function refreshState(force = false) {
@@ -399,7 +798,8 @@
 
     function initChromeForPack(pack) {
       const cfg = PACK_CONFIG[pack] || PACK_CONFIG['project-mgmt'];
-      document.getElementById('pack-pill').textContent = pack;
+      const pill = document.getElementById('pack-pill');
+      if (pill) pill.textContent = '🔒 ' + pack;
       document.getElementById('assistant-title').textContent = cfg.label;
       document.getElementById('tabs-bar').innerHTML = cfg.tabs.map((t, i) =>
         `<button class="tab-btn ${i === 0 ? 'active' : ''}" data-tab="${t.id}" onclick="switchTab('${t.id}')">${esc(t.label)}</button>`
@@ -419,14 +819,27 @@
     function renderAll(force = false) {
       if (!STATE) return;
       const pack = STATE.pack || 'project-mgmt';
-      if (pack !== LAST_PACK) {
-        LAST_PACK = pack;
-        initChromeForPack(pack);
-      }
+      if (pack !== LAST_PACK) { LAST_PACK = pack; initChromeForPack(pack); }
 
       const audit = STATE.audit || {};
       const assistant = STATE.assistant || {};
-      if (assistant.active_agent && LAST_MSG_COUNT === -1) ACTIVE_AGENT = assistant.active_agent;
+      if (assistant.available_models) {
+        const firstLoad = !(AVAILABLE_MODELS[ACTIVE_AGENT] || []).length;
+        AVAILABLE_MODELS = assistant.available_models;
+        if (firstLoad) {
+          if (assistant.models_by_agent) MODELS_BY_AGENT = { ...MODELS_BY_AGENT, ...assistant.models_by_agent };
+          if (assistant.efforts_by_agent) EFFORTS_BY_AGENT = { ...EFFORTS_BY_AGENT, ...assistant.efforts_by_agent };
+          if (assistant.active_agent) ACTIVE_AGENT = assistant.active_agent;
+          if (assistant.exec_mode) {
+            EXEC_MODE = assistant.exec_mode;
+            const es = document.getElementById('exec-mode-select');
+            if (es) es.value = EXEC_MODE;
+          }
+          renderModelPicker();
+        }
+      } else if (assistant.active_agent && LAST_MSG_COUNT === -1) {
+        ACTIVE_AGENT = assistant.active_agent;
+      }
       const avail = assistant.available_agents || {};
       document.querySelectorAll('.engine-btn').forEach(b => {
         const ag = b.dataset.agent;
@@ -437,15 +850,34 @@
       const msgs = assistant.messages || [];
       if (!SENDING && msgs.length !== LAST_MSG_COUNT) {
         LAST_MSG_COUNT = msgs.length;
+        RAW_MSG_CACHE = msgs.map(m => m.content || '');
         const box = document.getElementById('chat-messages');
         if (msgs.length > 0) {
-          box.innerHTML = msgs.map(m => `
-            <div class="msg msg-${m.role === 'user' ? 'user' : 'assistant'}">
-              <div class="msg-meta">${m.role === 'user' ? '你 -> ' + esc(m.agent || '') : '🤖 ' + esc(m.agent || '')}</div>
-              ${esc(m.content || '')}
-            </div>
-          `).join('');
+          box.innerHTML = msgs.map((m, idx) => {
+            const mt = (m.model ? ' · ' + m.model : '') + (m.effort ? ' [' + m.effort + ']' : '');
+            if (m.role === 'user') {
+              return `<div class="msg msg-user"><div class="msg-meta" style="margin-bottom:4px;">你 → ${esc((m.agent || '') + mt)}</div>${esc(m.content || '')}</div>`;
+            }
+            return `
+              <div class="msg msg-assistant">
+                <div class="msg-header">
+                  <span class="msg-meta">🤖 ${esc((m.agent || '') + mt)}</span>
+                  <button class="copy-btn" id="copy-btn-${idx}" onclick="copyMessage(${idx})">📋 複製</button>
+                </div>
+                <div class="md-body">${renderMarkdown(m.content || '')}</div>
+              </div>`;
+          }).join('');
+          renderMermaidInside(box);
           box.scrollTop = box.scrollHeight;
+        } else {
+          box.innerHTML = `
+            <div class="msg msg-assistant">
+              <div class="msg-header"><span class="msg-meta">✨ 互動式助手已就緒</span></div>
+              <div class="md-body">
+                <p>目前鎖定技能包：<strong>${esc(pack)}</strong>（確保環境一致性，且技能與工作區完全留在本機）。</p>
+                <p>你可以在上方自由切換 <strong>agy / Claude Code / Codex</strong>、訂閱內的 <strong>Model</strong> 與推理強度 <strong>Effort</strong>，或點上方快捷指令開始健檢與協作！</p>
+              </div>
+            </div>`;
         }
       }
 
@@ -467,7 +899,6 @@
       return (reds.length || ambers.length) ? reds.concat(ambers).join('') : '<div class="alert alert-green">✅ 目前所有檢核項目全數通過！</div>';
     }
 
-    /* ==================== 1. PROJECT-MGMT VIEW ==================== */
     function renderPMBoard(force) {
       const audit = STATE.audit || {};
       const tasks = STATE.tasks || [];
@@ -484,7 +915,7 @@
         <div class="kpi"><div class="label">目標總達成率</div><div class="value" style="color:var(--accent)">${avgObjPct}%</div><div class="hint">${objectives.length} 個目標</div></div>
         <div class="kpi"><div class="label">QA 驗證完成</div><div class="value" style="color:var(--green)">${verifiedDone} / ${tasks.length}</div><div class="hint">${activeOpen} 進行/待辦</div></div>
         <div class="kpi"><div class="label">最高人力負荷</div><div class="value" style="color:${maxUtil > 100 ? 'var(--red)' : (maxUtil >= 80 ? 'var(--amber)' : 'var(--green)')}">${maxUtil}%</div><div class="hint">${members.length} 位成員</div></div>
-        <div class="kpi"><div class="label">紅燈 / 黃燈</div><div class="value" style="color:${redCount ? 'var(--red)' : 'var(--green)'}">${redCount} <span style="font-size:14px;color:var(--amber)">/ ${amberCount}</span></div><div class="hint">方向/時程/品質</div></div>
+        <div class="kpi"><div class="label">紅燈 / 黃燈</div><div class="value" style="color:${redCount ? 'var(--red)' : 'var(--green)'}">${redCount} <span style="font-size:15px;color:var(--amber)">/ ${amberCount}</span></div><div class="hint">方向/時程/品質</div></div>
       `;
 
       const wlMap = Object.fromEntries((audit.workload || []).map(w => [w.member, w]));
@@ -493,7 +924,7 @@
       const taskCard = (t) => `
         <div class="task-row">
           <div class="task-top">
-            <strong style="font-size:12px;">${esc(t.id)} · ${esc(t.title)}</strong>
+            <strong style="font-size:12.5px;">${esc(t.id)} · ${esc(t.title)}</strong>
             <div><span class="tag">${esc(t.objective_id || '無目標')}</span><span class="tag">${esc(t.estimated_hours || 0)}h</span><span class="tag st-${esc(t.status || 'todo')}">${esc(t.status || 'todo')}</span></div>
           </div>
           <div class="task-controls">
@@ -510,21 +941,30 @@
 
       const overloadAlerts = (audit.amber_issues || []).filter(x => x.includes('[OVERLOAD]') || x.includes('[UNASSIGNED]')).map(a => `<div class="alert alert-amber">${esc(a)}</div>`).join('');
       const unassigned = tasks.filter(t => !t.assignee || !memberIds.includes(t.assignee));
+      const ghRepoLabel = (STATE.github && STATE.github.repo) ? STATE.github.repo : '';
       document.getElementById('panel-t1').innerHTML = `
+        <div class="card" style="padding:10px 14px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
+          <div style="font-size:12.5px;color:var(--muted);">
+            專案人力來源：<strong style="color:var(--text);">${esc(ghRepoLabel || '本機團隊設定')}</strong>（共 <strong>${members.length}</strong> 位 Owner &amp; Collaborators）
+          </div>
+          <button class="btn-secondary" style="font-size:11.5px;padding:5px 10px;" onclick="syncGitHubReadonly()">👥 唯讀同步 GitHub Owner &amp; Collaborators</button>
+        </div>
         ${overloadAlerts}
         <div class="grid-2">${members.map(m => {
-          const wl = wlMap[m.id] || { open_hours: 0, weekly_capacity: m.weekly_capacity_hours || 40, utilization_pct: 0 };
+          const wl = wlMap[m.id] || { open_hours: 0, open_tasks: 0, weekly_capacity: m.weekly_capacity_hours || 40, utilization_pct: 0 };
           const util = wl.utilization_pct || 0;
           const fillClass = util > 100 ? 'fill-red' : (util >= 80 ? 'fill-amber' : 'fill-green');
           const mTasks = tasks.filter(t => t.assignee === m.id);
+          const openCount = mTasks.filter(t => t.status !== 'done').length;
+          const ownerBadge = (m.is_owner || /owner/i.test(m.role || '')) ? '<span class="tag" style="background:rgba(251,191,36,0.16);color:#fcd34d;border-color:rgba(251,191,36,0.4);">👑 Owner</span>' : '';
           return `<div class="member-card ${util > 100 ? 'overload' : ''}">
-            <div class="member-head"><div><div style="font-weight:700;font-size:14px;">${esc(m.name || m.id)}</div><div style="font-size:11px;color:var(--muted)">${esc(m.role || '')}</div></div>
-            <div style="text-align:right;"><div style="font-size:16px;font-weight:700;color:${util > 100 ? 'var(--red)' : (util >= 80 ? 'var(--amber)' : 'var(--green)')}">${util}%</div><div style="font-size:10px;color:var(--muted)">${wl.open_hours}h / ${wl.weekly_capacity}h</div></div></div>
+            <div class="member-head"><div><div style="font-weight:700;font-size:14px;display:flex;align-items:center;gap:6px;">${esc(m.name || m.id)} ${ownerBadge}</div><div style="font-size:11px;color:var(--muted)">${esc(m.role || '')}</div></div>
+            <div style="text-align:right;"><div style="font-size:17px;font-weight:800;color:${util > 100 ? 'var(--red)' : (util >= 80 ? 'var(--amber)' : 'var(--green)')}">${util > 0 ? util + '%' : openCount + ' 項'}</div><div style="font-size:10.5px;color:var(--muted)">${wl.open_hours}h / ${wl.weekly_capacity}h · ${openCount} 進行中</div></div></div>
             <div class="bar-track"><div class="bar-fill ${fillClass}" style="width:${Math.min(100, util)}%"></div></div>
-            <div>${mTasks.length ? mTasks.map(taskCard).join('') : '<div style="font-size:11px;color:var(--muted);padding:6px 0;">目前無指派任務</div>'}</div>
+            <div>${mTasks.length ? mTasks.map(taskCard).join('') : '<div style="font-size:11.5px;color:var(--muted);padding:6px 0;">目前無指派任務</div>'}</div>
           </div>`;
         }).join('')}</div>
-        ${unassigned.length ? `<div class="card" style="margin-top:12px;"><h2>⚠️ 未指派任務</h2>${unassigned.map(taskCard).join('')}</div>` : ''}
+        ${unassigned.length ? `<div class="card" style="margin-top:14px;"><h2>⚠️ 未指派／非名單負責人任務（${unassigned.length}）</h2>${unassigned.map(taskCard).join('')}</div>` : ''}
       `;
 
       const objAudit = Object.fromEntries((audit.objectives || []).map(o => [o.id, o]));
@@ -558,143 +998,227 @@
           ${tasks.map(t => `<tr><td><strong>${esc(t.id)}</strong><br/>${esc(t.title)}</td><td><span class="tag">${esc(t.objective_id || '-')}</span></td><td>${esc(t.assignee || '-')}</td><td><span class="tag st-${esc(t.status)}">${esc(t.status)}</span><br/><span class="tag st-${esc(t.qa_status)}">QA:${esc(t.qa_status)}</span></td><td>${(t.acceptance_criteria || []).map(c => `<div>${c.passed ? '✅' : '⬜'} ${esc(c.criterion)}</div>`).join('') || '-'}</td><td>${(t.evidence || []).map(e => `<div>• ${esc(e)}</div>`).join('') || '-'}</td></tr>`).join('')}
         </tbody></table></div></div>`;
 
-      renderMermaidDocPanel(STATE.architecture_md || '', STATE.charter_md || '', '🗺️ 完整架構圖（ARCHITECTURE.md）', '📑 專案計劃書（CHARTER.md）', force);
+      renderMarkdownDocPanel(STATE.architecture_md || '', STATE.charter_md || '', '🗺️ 完整架構圖（ARCHITECTURE.md）', '📑 專案計劃書（CHARTER.md）', force);
+      renderGitHubPanel('panel-t5');
+    }
 
+    function renderGitHubPanel(targetId) {
       const gh = STATE.github || {};
       const ghIssues = gh.issues || [];
       const ghPrs = gh.pull_requests || [];
       const ghMs = gh.milestones || [];
       const ghCi = gh.ci_runs || [];
       const ghProps = gh.pending_proposals || [];
-      const t5 = document.getElementById('panel-t5');
-      if (t5) {
-        t5.innerHTML = `
-          <div class="alert alert-amber">🔒 <strong>STRICT NO-PUSH POLICY（嚴禁未經核准推送）</strong>：GitHub 同步僅限 <code>GET</code> 唯讀；AI 助手絕不可自行 <code>git push</code> 或修改遠端 Issue/PR，所有寫入建議皆須經下方審批佇列由你明確按「核准」才執行。</div>
-          <div class="card">
-            <h2>
-              <span>🐙 連結 GitHub Repository</span>
-              <div style="display:flex;gap:6px;align-items:center;">
-                <input id="gh-repo-input" value="${esc(gh.repo || '')}" placeholder="owner/repo" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:12px;width:230px;" />
-                <button id="gh-sync-btn" class="tab-btn" onclick="syncGitHubReadonly()">🔄 唯讀同步 GitHub</button>
-              </div>
-            </h2>
-            <div style="font-size:11px;color:var(--muted);">上次唯讀同步：${esc(gh.synced_at || '尚未同步')} · Open Issues: ${ghIssues.filter(i => i.state === 'open').length} · Open PRs: ${ghPrs.filter(p => p.state === 'open').length} · Milestones: ${ghMs.length}</div>
-          </div>
-          <div class="card">
-            <h2>🛡️ 待核准 GitHub 寫入提案佇列（${ghProps.filter(p => p.status === 'awaiting_approval').length} 筆待審批）</h2>
-            ${ghProps.length ? `<table><thead><tr><th>ID</th><th>操作類型</th><th>提案標題與說明</th><th>狀態</th><th>審批</th></tr></thead><tbody>
-              ${ghProps.map(p => `<tr>
-                <td><strong>${esc(p.id)}</strong></td>
-                <td><span class="tag">${esc(p.action_type)}</span></td>
-                <td><strong>${esc(p.title)}</strong><div style="font-size:11px;color:var(--muted)">${esc(p.rationale || '')}</div></td>
-                <td><span class="tag st-${esc(p.status)}">${esc(p.status)}</span>${p.result_url ? ` <a href="${esc(p.result_url)}" target="_blank" style="color:var(--accent)">查看</a>` : ''}</td>
-                <td>${p.status === 'awaiting_approval' ? `<button class="tab-btn" style="color:#4ade80;border-color:#22c55e;padding:3px 7px;" onclick="approveGitHubProposal('${esc(p.id)}','${esc(p.title)}')">✅ 核准</button> <button class="tab-btn" style="color:#f87171;border-color:#ef4444;padding:3px 7px;" onclick="rejectGitHubProposal('${esc(p.id)}')">❌ 拒絕</button>` : '-'}</td>
-              </tr>`).join('')}
-            </tbody></table>` : '<div style="font-size:12px;color:var(--muted);">目前無待核准之 GitHub 寫入提案。</div>'}
-          </div>
-          <div class="grid-2">
-            <div class="card">
-              <h2>📌 GitHub Issues（唯讀）</h2>
-              ${ghIssues.length ? `<table><thead><tr><th>#</th><th>標題</th><th>指派</th><th>狀態</th></tr></thead><tbody>
-                ${ghIssues.slice(0, 15).map(i => `<tr><td><a href="${esc(i.url)}" target="_blank" style="color:var(--accent)">#${esc(i.number)}</a></td><td>${esc(i.title)}</td><td>${(i.assignees || []).join(', ') || '-'}</td><td><span class="tag st-${i.state === 'open' ? 'in_progress' : 'done'}">${esc(i.state)}</span></td></tr>`).join('')}
-              </tbody></table>` : '<div style="font-size:12px;color:var(--muted);">尚無同步到的 Issues（點上方「唯讀同步 GitHub」抓取）</div>'}
+      const ghCollabs = gh.collaborators || [];
+      const el = document.getElementById(targetId || 'panel-t5');
+      if (!el) return;
+      el.innerHTML = `
+        <div class="alert alert-amber">🔒 <strong>STRICT NO-PUSH POLICY（嚴禁未經核准推送）</strong>：GitHub 同步僅限 <code>GET</code> 唯讀；AI 助手絕不可自行 <code>git push</code> 或修改遠端 Issue/PR，所有寫入建議皆須經下方審批佇列由你明確按「核准」才執行。</div>
+        <div class="card">
+          <h2>
+            <span>🐙 連結 GitHub Repository</span>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <input type="text" id="gh-repo-input" value="${esc(gh.repo || '')}" placeholder="owner/repo" style="width:230px;padding:5px 8px;" />
+              <button id="gh-sync-btn" class="tab-btn" onclick="syncGitHubReadonly()">🔄 唯讀同步 GitHub</button>
             </div>
-            <div class="card">
-              <h2>🔀 Pull Requests & CI（唯讀）</h2>
-              ${ghPrs.length ? `<table><thead><tr><th>PR</th><th>標題</th><th>分支</th><th>狀態</th></tr></thead><tbody>
-                ${ghPrs.slice(0, 10).map(p => `<tr><td><a href="${esc(p.url)}" target="_blank" style="color:var(--accent)">#${esc(p.number)}</a></td><td>${esc(p.title)}</td><td><code>${esc(p.head_branch)}</code></td><td><span class="tag st-${p.state === 'merged' ? 'done' : 'in_progress'}">${esc(p.state)}</span></td></tr>`).join('')}
-              </tbody></table>` : '<div style="font-size:12px;color:var(--muted);">尚無同步到的 Pull Requests</div>'}
-              ${ghCi.length ? `<div style="margin-top:10px;"><strong style="font-size:12px;">最近 CI 執行：</strong>${ghCi.slice(0, 5).map(r => `<div style="font-size:11px;margin-top:3px;"><span class="tag st-${r.conclusion === 'success' ? 'passed' : 'warning'}">${esc(r.conclusion)}</span> ${esc(r.name)} (${esc(r.branch)})</div>`).join('')}</div>` : ''}
-            </div>
+          </h2>
+          <div style="font-size:11.5px;color:var(--muted);">上次唯讀同步：${esc(gh.synced_at || '尚未同步')} · Owner &amp; Collaborators: ${ghCollabs.length} · Open Issues: ${ghIssues.filter(i => i.state === 'open').length} · Open PRs: ${ghPrs.filter(p => p.state === 'open').length} · Milestones: ${ghMs.length}</div>
+        </div>
+        <div class="card">
+          <h2>🛡️ 待核准 GitHub 寫入提案佇列（${ghProps.filter(p => p.status === 'awaiting_approval').length} 筆待審批）</h2>
+          ${ghProps.length ? `<table><thead><tr><th>ID</th><th>操作類型</th><th>提案標題與說明</th><th>狀態</th><th>審批</th></tr></thead><tbody>
+            ${ghProps.map(p => `<tr>
+              <td><strong>${esc(p.id)}</strong></td><td><span class="tag">${esc(p.action_type || p.type || '-')}</span></td>
+              <td><strong>${esc(p.title || (p.payload && p.payload.title) || p.action || '')}</strong><div style="font-size:11px;color:var(--muted)">${esc(p.rationale || p.notes || p.action || '')}</div>${(p.commands || (p.payload && p.payload.commands)) ? `<pre style="margin:6px 0 0;padding:6px 8px;background:#090f1d;border:1px solid var(--border);border-radius:6px;font-size:11px;white-space:pre-wrap;overflow:auto;">${esc(p.commands || p.payload.commands)}</pre>` : ''}${p.command_output ? `<pre style="margin:6px 0 0;padding:6px 8px;background:rgba(34,197,94,0.08);border:1px solid rgba(34,197,94,0.3);border-radius:6px;font-size:11px;white-space:pre-wrap;max-height:140px;overflow:auto;">${esc(p.command_output)}</pre>` : ''}</td>
+              <td><span class="tag st-${esc(p.status)}">${esc(p.status)}</span>${p.result_url ? ` <a href="${esc(p.result_url)}" target="_blank" style="color:var(--accent)">查看</a>` : ''}</td>
+              <td>${p.status === 'awaiting_approval' ? `<button class="tab-btn" style="color:#4ade80;border-color:#22c55e;padding:3px 8px;" onclick="approveGitHubProposal('${esc(p.id)}','${esc(p.title || (p.payload && p.payload.title) || p.id)}')">✅ 核准</button> <button class="tab-btn" style="color:#f87171;border-color:#ef4444;padding:3px 8px;" onclick="rejectGitHubProposal('${esc(p.id)}')">❌ 拒絕</button>` : '-'}</td>
+            </tr>`).join('')}
+          </tbody></table>` : '<div style="font-size:12px;color:var(--muted);">目前無待核准之 GitHub 寫入提案。</div>'}
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h2>📌 GitHub Issues（唯讀）</h2>
+            ${ghIssues.length ? `<table><thead><tr><th>#</th><th>標題</th><th>指派</th><th>狀態</th></tr></thead><tbody>
+              ${ghIssues.slice(0, 15).map(i => `<tr><td><a href="${esc(i.url)}" target="_blank" style="color:var(--accent)">#${esc(i.number)}</a></td><td>${esc(i.title)}</td><td>${(i.assignees || []).join(', ') || '-'}</td><td><span class="tag st-${i.state === 'open' ? 'in_progress' : 'done'}">${esc(i.state)}</span></td></tr>`).join('')}
+            </tbody></table>` : '<div style="font-size:12px;color:var(--muted);">尚無同步到的 Issues（點上方「唯讀同步 GitHub」抓取）</div>'}
           </div>
-        `;
-      }
+          <div class="card">
+            <h2>🔀 Pull Requests &amp; CI（唯讀）</h2>
+            ${ghPrs.length ? `<table><thead><tr><th>PR</th><th>標題</th><th>分支</th><th>狀態</th></tr></thead><tbody>
+              ${ghPrs.slice(0, 10).map(p => `<tr><td><a href="${esc(p.url)}" target="_blank" style="color:var(--accent)">#${esc(p.number)}</a></td><td>${esc(p.title)}</td><td><code>${esc(p.head_branch)}</code></td><td><span class="tag st-${p.state === 'merged' ? 'done' : 'in_progress'}">${esc(p.state)}</span></td></tr>`).join('')}
+            </tbody></table>` : '<div style="font-size:12px;color:var(--muted);">尚無同步到的 Pull Requests</div>'}
+            ${ghCi.length ? `<div style="margin-top:10px;"><strong style="font-size:12px;">最近 CI 執行：</strong>${ghCi.slice(0, 5).map(r => `<div style="font-size:11.5px;margin-top:4px;"><span class="tag st-${r.conclusion === 'success' ? 'passed' : 'warning'}">${esc(r.conclusion)}</span> ${esc(r.name)} (${esc(r.branch)})</div>`).join('')}</div>` : ''}
+          </div>
+        </div>
+      `;
     }
 
-    /* ==================== 2. ACADEMIC-RESEARCH VIEW ==================== */
     function renderAcademicBoard(force) {
       const audit = STATE.audit || {};
       const milestones = STATE.milestones || [];
       const papers = STATE.papers || [];
       const exps = STATE.experiments || [];
       const checks = STATE.ethics_checks || [];
-
+      const researcher = STATE.researcher || { name: '研究者本人' };
+      const skillLanes = STATE.skill_lanes || [];
+      const nextAct = STATE.next_action || null;
+      const pendingExternal = ((STATE.github && STATE.github.pending_proposals) || []).filter(p => p.status === 'awaiting_approval').length;
       const avgPct = milestones.length ? Math.round(milestones.reduce((s, m) => s + (Number(m.completion_pct) || 0), 0) / milestones.length) : 0;
       const verifiedPapers = papers.filter(p => p.citation_verified).length;
       const doneExps = exps.filter(e => e.status === 'done').length;
       const passedEth = checks.filter(c => c.status === 'passed').length;
 
       document.getElementById('kpi-grid').innerHTML = `
-        <div class="kpi"><div class="label">研究總進度</div><div class="value" style="color:var(--accent)">${avgPct}%</div><div class="hint">${esc(STATE.target_venue || '目標期刊/會議')}</div></div>
-        <div class="kpi"><div class="label">文獻庫 / 引文已查核</div><div class="value" style="color:var(--green)">${verifiedPapers} / ${papers.length}</div><div class="hint">PRISMA 收錄 ${papers.filter(p => p.status === 'included').length} 篇</div></div>
+        <div class="kpi"><div class="label">研究流程總進度</div><div class="value" style="color:var(--accent)">${avgPct}%</div><div class="hint">${esc(STATE.target_venue || '6 階段標準流程')}</div></div>
+        <div class="kpi"><div class="label">文獻庫 / 引文查核</div><div class="value" style="color:var(--green)">${verifiedPapers} / ${papers.length}</div><div class="hint">PRISMA 收錄 ${papers.filter(p => p.status === 'included').length} 篇</div></div>
         <div class="kpi"><div class="label">實驗與基準測試</div><div class="value" style="color:var(--purple)">${doneExps} / ${exps.length}</div><div class="hint">可重現 ${exps.filter(e => e.reproducible).length} 組</div></div>
-        <div class="kpi"><div class="label">學術倫理硬閘門</div><div class="value" style="color:${passedEth === checks.length ? 'var(--green)' : 'var(--amber)'}">${passedEth} / ${checks.length}</div><div class="hint">通過檢查項</div></div>
+        <div class="kpi"><div class="label">倫理閘門 / 待核准對外</div><div class="value" style="color:${(passedEth === checks.length && checks.length && !pendingExternal) ? 'var(--green)' : 'var(--amber)'}">${passedEth}/${checks.length} · ${pendingExternal}</div><div class="hint">以 ${esc(researcher.name)} 名義對外前必審批</div></div>
       `;
 
+      const advisorHtml = nextAct ? `
+        <div class="card" style="border-color:rgba(56,189,248,0.45);background:linear-gradient(135deg,rgba(14,165,233,0.12),rgba(15,23,42,0.92));">
+          <h2>
+            <span>🧭 持續研究導航：目前階段 — ${esc(nextAct.title || '')}</span>
+            <button class="btn-primary" style="font-size:12px;padding:6px 12px;" id="acad-next-btn">⚡ 依 Skills 推進下一步</button>
+          </h2>
+          <div style="font-size:12px;color:var(--text-soft);margin-bottom:6px;">退出閘門：${esc(nextAct.exit_gate || '-')}</div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:${(nextAct.blockers || []).length ? '8px' : '0'};">
+            ${(nextAct.skills || []).map(sk => `<span class="tag" style="background:rgba(56,189,248,0.14);color:#7dd3fc;border-color:rgba(56,189,248,0.35);">🛠️ ${esc(sk)}</span>`).join('')}
+          </div>
+          ${(nextAct.blockers || []).length ? `<div style="font-size:11.5px;color:#fcd34d;">⚠️ 待排除卡點：${nextAct.blockers.map(b => esc(b)).join(' · ')}</div>` : ''}
+        </div>` : '';
+
+      const personalStripHtml = `
+        <div class="card" style="padding:10px 14px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+            <div style="font-size:12.5px;color:var(--muted);">
+              👤 研究者本人：<strong style="color:var(--text);">${esc(researcher.name)}</strong> × 🤖 <strong>個人研究助手</strong>（以你名義對外，所有對外動作必經你核准）
+            </div>
+            <span class="tag" style="background:rgba(251,191,36,0.14);color:#fcd34d;border-color:rgba(251,191,36,0.35);">🔒 1 對 1 個人模式 · Skills 內部專業分工</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            ${skillLanes.map(ln => `<span class="tag" title="${esc((ln.skills || []).join(', '))}">🤖 ${esc(ln.label)}（${(ln.skills || []).length} skills）</span>`).join('')}
+          </div>
+        </div>
+        <div class="card" style="border-color:rgba(168,85,247,0.45);background:linear-gradient(135deg,rgba(168,85,247,0.10),rgba(15,23,42,0.92));">
+          <h2>
+            <span>🚀 端對端全流程試跑（文獻 → 設計 → 實跑實驗 → 有沒有料判定 → 論文初稿）</span>
+            <button id="autopilot-stop-btn" class="btn-secondary" style="display:${AUTOPILOT_RUNNING ? 'inline-block' : 'none'};color:#f87171;border-color:#ef4444;font-size:11.5px;padding:4px 10px;" onclick="stopAutopilot()">⏹ 停止試跑</button>
+          </h2>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:6px;">
+            <input type="text" id="autopilot-topic" value="${esc(AUTOPILOT_TOPIC)}" oninput="AUTOPILOT_TOPIC = this.value" placeholder="輸入想試跑的研究點子或主線（留空則依目前專案直接試跑）" style="flex:1;min-width:220px;padding:6px 10px;" />
+            <button id="autopilot-s5-btn" class="btn-primary" style="font-size:12px;padding:6px 11px;" ${AUTOPILOT_RUNNING ? 'disabled' : ''} onclick="runResearchAutopilot(5)">🧪 試跑 S1→S5（看有沒有料）</button>
+            <button id="autopilot-s6-btn" class="btn-secondary" style="font-size:12px;padding:6px 11px;border-color:rgba(168,85,247,0.5);color:#e9d5ff;" ${AUTOPILOT_RUNNING ? 'disabled' : ''} onclick="runResearchAutopilot(6)">📄 全流程 S1→S6（含論文初稿）</button>
+          </div>
+          <div id="autopilot-status" style="font-size:11.5px;color:var(--muted);">${esc(AUTOPILOT_STATUS || '每階段依對應 Skills 執行並即時更新看板，S2 後自動查核引文，絕不捏造論文或實驗數據。')}</div>
+        </div>`;
+
+      const activeInputId = document.activeElement ? document.activeElement.id : '';
       const msStatuses = ['todo', 'in_progress', 'done'];
+      const execOptions = [
+        { v: 'assistant', label: '🤖 助手依 Skills 執行' },
+        { v: 'me', label: '👤 我本人處理' },
+        { v: 'review_needed', label: '⏳ 待我審核拍板' }
+      ];
+      if (force || activeInputId !== 'autopilot-topic') {
       document.getElementById('panel-t1').innerHTML = `
-        <div class="card"><h2>📈 研究進度里程碑</h2>
-          ${milestones.map(m => `
-            <div class="task-row">
+        ${advisorHtml}
+        ${personalStripHtml}
+        <div class="card"><h2>📈 六階段標準研究流程與 Skills 分工執行</h2>
+          ${milestones.map((m, idx) => {
+            const skList = Array.isArray(m.skills) ? m.skills : [];
+            const curExec = m.executor || 'assistant';
+            return `<div class="task-row">
               <div class="task-top">
-                <strong>${esc(m.id)} · ${esc(m.title)}</strong>
-                <div><span class="tag">${esc(m.stage)}</span><span class="tag">截止 ${esc(m.due_date || '-')}</span>
-                  <select onchange="updatePackItem('milestone','${esc(m.id)}',{status:this.value, completion_pct:this.value==='done'?100:(this.value==='in_progress'?50:0)})">
-                    ${msStatuses.map(st => `<option value="${st}" ${m.status === st ? 'selected' : ''}>${st}</option>`).join('')}
+                <strong style="font-size:13px;">${esc(m.id)} · ${esc(m.title)}</strong>
+                <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
+                  <span class="tag">${esc(m.stage)}</span>
+                  <select onchange="updatePackItem('milestone','${esc(m.id)}',{executor:this.value})">
+                    ${execOptions.map(o => `<option value="${o.v}" ${curExec === o.v ? 'selected' : ''}>${o.label}</option>`).join('')}
                   </select>
+                  <select onchange="updatePackItem('milestone','${esc(m.id)}',{status:this.value, completion_pct:this.value==='done'?100:(this.value==='in_progress'?50:0)})">${msStatuses.map(st => `<option value="${st}" ${m.status === st ? 'selected' : ''}>${st}</option>`).join('')}</select>
                 </div>
               </div>
+              <div style="display:flex;gap:4px;flex-wrap:wrap;margin:6px 0 4px;">
+                ${skList.map(sk => `<span class="tag" style="background:rgba(168,85,247,0.13);color:#d8b4fe;border-color:rgba(168,85,247,0.3);">🛠️ ${esc(sk)}</span>`).join('')}
+              </div>
+              ${m.exit_gate ? `<div style="font-size:11px;color:var(--muted);margin-bottom:4px;">閘門：${esc(m.exit_gate)}</div>` : ''}
               <div class="bar-track"><div class="bar-fill fill-blue" style="width:${Number(m.completion_pct) || 0}%"></div></div>
-              <div style="font-size:11px;color:var(--muted)">${esc(m.notes || '')}</div>
-            </div>`).join('')}
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span style="font-size:11.5px;color:var(--muted)">${esc(m.notes || (m.due_date ? '截止 ' + m.due_date : ''))}</span>
+                <div style="display:flex;gap:6px;">
+                  <button class="btn-secondary" style="font-size:11px;padding:3px 8px;" data-stage-idx="${idx}" data-stage-mode="execute">⚡ 呼叫 Skills 執行</button>
+                  <button class="btn-secondary" style="font-size:11px;padding:3px 8px;" data-stage-idx="${idx}" data-stage-mode="delegate">📋 拆解給各 Skill</button>
+                </div>
+              </div>
+            </div>`;
+          }).join('')}
         </div>
-        <div class="card"><h2>🧪 實驗與基準測試追蹤表</h2><div style="overflow:auto;"><table>
-          <thead><tr><th>ID</th><th>實驗名稱</th><th>方法</th><th>資料集</th><th>主要指標</th><th>vs Baseline</th><th>可重現</th><th>狀態</th></tr></thead>
-          <tbody>${exps.map(e => `<tr><td><strong>${esc(e.id)}</strong></td><td>${esc(e.name)}</td><td>${esc(e.method)}</td><td>${esc(e.dataset)}</td><td><strong>${esc(e.primary_metric)}</strong></td><td style="color:var(--green)">${esc(e.baseline_delta)}</td><td>${e.reproducible ? '✅' : '⚠️'}</td><td><span class="tag st-${esc(e.status)}">${esc(e.status)}</span></td></tr>`).join('')}</tbody>
-        </table></div></div>
-      `;
+        <div class="card"><h2>🧪 實驗與基準測試追蹤表（共 ${exps.length} 組）</h2>${exps.length ? `<div style="overflow:auto;"><table>
+          <thead><tr><th>ID</th><th>實驗名稱</th><th>方法</th><th>資料集</th><th>主要指標</th><th>vs Baseline</th><th>執行分工</th><th>可重現</th><th>狀態</th></tr></thead>
+          <tbody>${exps.map(e => `<tr><td><strong>${esc(e.id)}</strong></td><td>${esc(e.name)}</td><td>${esc(e.method)}</td><td>${esc(e.dataset)}</td><td><strong>${esc(e.primary_metric)}</strong></td><td style="color:var(--green)">${esc(e.baseline_delta)}</td>
+            <td><select onchange="updatePackItem('experiment','${esc(e.id)}',{executor:this.value})">${execOptions.map(o => `<option value="${o.v}" ${(e.executor || 'assistant') === o.v ? 'selected' : ''}>${o.label}</option>`).join('')}</select></td>
+            <td>${e.reproducible ? '✅' : '⚠️'}</td><td><span class="tag st-${esc(e.status)}">${esc(e.status)}</span></td></tr>`).join('')}</tbody>
+        </table></div>` : '<div style="font-size:12px;color:var(--muted);">尚無實驗紀錄。可請助手套用 <code>experimental-design</code> 與 <code>baseline-runner</code> 建立基準與對照實驗。</div>'}</div>`;
+
+      const nextBtn = document.getElementById('acad-next-btn');
+      if (nextBtn && nextAct && nextAct.recommended_prompt) {
+        nextBtn.addEventListener('click', () => quickAsk(nextAct.recommended_prompt));
+      }
+      document.querySelectorAll('#panel-t1 button[data-stage-idx]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const m = milestones[Number(btn.dataset.stageIdx)];
+          if (!m) return;
+          runStageWithSkills(m.title || m.id, (m.skills || []).join(', '), m.executor || 'assistant', m.exit_gate || '', btn.dataset.stageMode);
+        });
+      });
+      }
 
       const pStatuses = ['crawled', 'screened', 'included', 'excluded'];
+      if (force || activeInputId !== 'acad-crawl-input') {
       document.getElementById('panel-t2').innerHTML = `
-        <div class="card"><h2>📚 學術論文爬取與 PRISMA 篩選庫（共 ${papers.length} 篇）</h2><div style="overflow:auto;"><table>
-          <thead><tr><th>ID</th><th>論文標題與作者</th><th>來源 (arXiv/DOI)</th><th>引文查核</th><th>篩選狀態</th><th>核心發現</th></tr></thead>
-          <tbody>${papers.map(p => `<tr>
-            <td><strong>${esc(p.id)}</strong></td>
-            <td><strong>${esc(p.title)}</strong><div style="color:var(--muted);font-size:11px;">${esc(p.authors)} (${esc(p.year)})</div></td>
-            <td><span class="tag">${esc(p.source)}</span></td>
+        <div class="card" style="padding:12px 14px;">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <input type="text" id="acad-crawl-input" placeholder="輸入論文關鍵字（例如: digital twin predictive maintenance LLM）" style="flex:1;min-width:220px;padding:6px 10px;" />
+            <button id="acad-crawl-btn" class="btn-primary" style="font-size:12px;padding:6px 12px;" onclick="academicCrawlPapers()">🔎 arXiv / OpenAlex 爬取</button>
+            <button id="acad-scan-btn" class="btn-secondary" style="font-size:12px;padding:6px 10px;" onclick="academicScanLocal()">📂 掃描專案 .bib／引文</button>
+            <button id="acad-verify-btn" class="btn-secondary" style="font-size:12px;padding:6px 10px;" onclick="academicVerifyCitations()">✅ DOI / arXiv 線上查核</button>
+          </div>
+        </div>
+        <div class="card"><h2>📚 學術論文爬取與 PRISMA 篩選庫（共 ${papers.length} 篇）</h2>${papers.length ? `<div style="overflow:auto;"><table>
+          <thead><tr><th>ID</th><th>論文標題與作者</th><th>來源</th><th>引文查核</th><th>狀態</th><th>核心發現</th></tr></thead>
+          <tbody>${papers.map(p => `<tr><td><strong>${esc(p.id)}</strong></td><td><strong>${p.url ? `<a href="${esc(p.url)}" target="_blank" style="color:var(--accent)">${esc(p.title)}</a>` : esc(p.title)}</strong><div style="color:var(--muted);font-size:11px;">${esc(p.authors)} ${p.year ? '(' + esc(p.year) + ')' : ''}</div></td><td><span class="tag">${esc(p.source)}</span></td>
             <td>${p.citation_verified ? '<span class="tag st-passed">✅ 已查核</span>' : '<span class="tag st-warning">⚠️ 待查核</span>'}</td>
-            <td><select onchange="updatePackItem('paper','${esc(p.id)}',{status:this.value})">${pStatuses.map(st => `<option value="${st}" ${p.status === st ? 'selected' : ''}>${st}</option>`).join('')}</select></td>
-            <td>${esc(p.key_finding || '')}</td>
-          </tr>`).join('')}</tbody>
-        </table></div></div>
-      `;
+            <td><select onchange="updatePackItem('paper','${esc(p.id)}',{status:this.value})">${pStatuses.map(st => `<option value="${st}" ${p.status === st ? 'selected' : ''}>${st}</option>`).join('')}</select></td><td>${esc(p.key_finding || '')}</td></tr>`).join('')}</tbody>
+        </table></div>` : '<div style="font-size:12px;color:var(--muted);">目前尚無收錄論文，可使用上方按鈕掃描專案 .bib／Markdown 引用，或直接透過 arXiv / OpenAlex 唯讀爬取。</div>'}</div>`;
+      }
 
       const eStatuses = ['pending', 'warning', 'passed', 'failed'];
       document.getElementById('panel-t3').innerHTML = `
         <div class="card"><h2>🚨 研究風險與合規警訊</h2>${renderAlertsHtml(audit)}</div>
         <div class="card"><h2>🛡️ 學術倫理、原創性與可重現性檢查表</h2><table>
-          <thead><tr><th>ID</th><th>類別</th><th>檢核項目</th><th>狀態</th><th>佐證紀錄</th></tr></thead>
-          <tbody>${checks.map(c => `<tr>
-            <td><strong>${esc(c.id)}</strong></td>
-            <td><span class="tag">${esc(c.category)}</span></td>
-            <td>${esc(c.item)}</td>
-            <td><select onchange="updatePackItem('ethics','${esc(c.id)}',{status:this.value})">${eStatuses.map(st => `<option value="${st}" ${c.status === st ? 'selected' : ''}>${st}</option>`).join('')}</select></td>
-            <td>${esc(c.evidence || '')}</td>
-          </tr>`).join('')}</tbody>
-        </table></div>
-      `;
+          <thead><tr><th>ID</th><th>類別</th><th>檢核項目與對應 Skills</th><th>狀態</th><th>佐證紀錄</th></tr></thead>
+          <tbody>${checks.map(c => `<tr><td><strong>${esc(c.id)}</strong></td><td><span class="tag">${esc(c.category)}</span></td><td>${esc(c.item)}${Array.isArray(c.skills) && c.skills.length ? '<div style="margin-top:4px;">' + c.skills.map(sk => `<span class="tag" style="font-size:10px;">🛠️ ${esc(sk)}</span>`).join('') + '</div>' : ''}</td>
+            <td><select onchange="updatePackItem('ethics','${esc(c.id)}',{status:this.value})">${eStatuses.map(st => `<option value="${st}" ${c.status === st ? 'selected' : ''}>${st}</option>`).join('')}</select></td><td>${esc(c.evidence || '')}</td></tr>`).join('')}</tbody>
+        </table></div>`;
 
-      renderMermaidDocPanel(STATE.proposal_md || '', '', '📝 研究計劃書與方法流程圖（PROPOSAL.md）', '', force);
+      const combinedProposal = (STATE.verdict_md ? STATE.verdict_md + '\n\n---\n\n' : '') + (STATE.proposal_md || '');
+      renderMarkdownDocPanel(
+        combinedProposal,
+        STATE.draft_paper_md || '',
+        STATE.verdict_md ? '⚖️ 有沒有料判定（FEASIBILITY_VERDICT.md）＆ 研究計劃書（PROPOSAL.md）' : '📝 研究計劃書與方法流程圖（PROPOSAL.md）',
+        STATE.draft_paper_md ? '📄 論文初稿（DRAFT_PAPER.md）' : '',
+        force
+      );
+      renderGitHubPanel('panel-t5');
     }
 
-    /* ==================== 3. EXEC-SECRETARY-DECK VIEW ==================== */
     function renderSecretaryBoard(force) {
       const audit = STATE.audit || {};
       const events = STATE.events || [];
       const items = STATE.action_items || [];
       const decks = STATE.decks || [];
       const drafts = STATE.comms_drafts || [];
-
       const openItems = items.filter(i => i.status !== 'done').length;
       const readyDecks = decks.filter(d => d.status === 'ready').length;
       const awaiting = drafts.filter(d => d.status === 'awaiting_approval').length;
@@ -708,76 +1232,44 @@
 
       const aStatuses = ['todo', 'in_progress', 'done'];
       document.getElementById('panel-t1').innerHTML = `
-        <div class="card"><h2>📅 行程與重要會議排程</h2>
-          <div class="grid-2">${events.map(e => `
-            <div class="member-card">
-              <div class="member-head"><strong>${esc(e.title)}</strong><span class="tag st-${esc(e.prep_status)}">${esc(e.prep_status)}</span></div>
-              <div style="font-size:12px;color:var(--muted);margin-top:4px;">🗓️ ${esc(e.date)} ${esc(e.time)} · 📍 ${esc(e.location || '-')}</div>
-              <div style="margin-top:6px;">${(e.attendees || []).map(a => `<span class="tag">👤 ${esc(a)}</span>`).join('')}${e.deck_linked ? `<span class="tag">📊 ${esc(e.deck_linked)}</span>` : ''}</div>
-            </div>`).join('')}
-          </div>
-        </div>
-        <div class="card"><h2>✅ 會議紀要待辦追蹤</h2><table>
-          <thead><tr><th>ID</th><th>來源會議</th><th>待辦事項</th><th>負責人</th><th>截止日</th><th>優先級</th><th>狀態</th></tr></thead>
-          <tbody>${items.map(it => `<tr>
-            <td><strong>${esc(it.id)}</strong></td><td>${esc(it.meeting)}</td><td>${esc(it.task)}</td><td>${esc(it.owner)}</td><td>${esc(it.due_date)}</td>
+        <div class="card"><h2>📅 行程與重要會議排程</h2><div class="grid-2">${events.map(e => `
+          <div class="member-card"><div class="member-head"><strong>${esc(e.title)}</strong><span class="tag st-${esc(e.prep_status)}">${esc(e.prep_status)}</span></div>
+          <div style="font-size:12px;color:var(--muted);margin-top:4px;">🗓️ ${esc(e.date)} ${esc(e.time)} · 📍 ${esc(e.location || '-')}</div>
+          <div style="margin-top:6px;">${(e.attendees || []).map(a => `<span class="tag">👤 ${esc(a)}</span>`).join('')}${e.deck_linked ? `<span class="tag">📊 ${esc(e.deck_linked)}</span>` : ''}</div></div>`).join('')}</div></div>
+        <div class="card"><h2>✅ 會議紀要待辦追蹤</h2><table><thead><tr><th>ID</th><th>來源會議</th><th>待辦事項</th><th>負責人</th><th>截止日</th><th>優先級</th><th>狀態</th></tr></thead><tbody>
+          ${items.map(it => `<tr><td><strong>${esc(it.id)}</strong></td><td>${esc(it.meeting)}</td><td>${esc(it.task)}</td><td>${esc(it.owner)}</td><td>${esc(it.due_date)}</td>
             <td><span class="tag st-${esc(it.priority)}">${esc(it.priority)}</span></td>
-            <td><select onchange="updatePackItem('action_item','${esc(it.id)}',{status:this.value})">${aStatuses.map(st => `<option value="${st}" ${it.status === st ? 'selected' : ''}>${st}</option>`).join('')}</select></td>
-          </tr>`).join('')}</tbody>
-        </table></div>
-      `;
+            <td><select onchange="updatePackItem('action_item','${esc(it.id)}',{status:this.value})">${aStatuses.map(st => `<option value="${st}" ${it.status === st ? 'selected' : ''}>${st}</option>`).join('')}</select></td></tr>`).join('')}</tbody></table></div>`;
 
       const dStatuses = ['outline', 'drafting', 'visual_qa', 'ready'];
-      document.getElementById('panel-t2').innerHTML = `
-        <div class="card"><h2>📊 簡報與視覺交付物看板</h2><div class="grid-2">
-          ${decks.map(d => `
-            <div class="member-card">
-              <div class="member-head"><strong>${esc(d.id)} · ${esc(d.title)}</strong>
-                <select onchange="updatePackItem('deck','${esc(d.id)}',{status:this.value})">${dStatuses.map(st => `<option value="${st}" ${d.status === st ? 'selected' : ''}>${st}</option>`).join('')}</select>
-              </div>
-              <div style="margin:6px 0;"><span class="tag">受眾: ${esc(d.audience)}</span><span class="tag">主題: ${esc(d.theme)}</span><span class="tag">${esc(d.slides_count)} 頁</span><span class="tag">截止 ${esc(d.due_date)}</span></div>
-              <div style="font-size:12px;color:var(--muted);">檔案: <code>${esc(d.file_path || '-')}</code></div>
-              <div style="font-size:12px;color:#fde68a;margin-top:4px;">審校備註: ${esc(d.review_notes || '無')}</div>
-            </div>`).join('')}
-        </div></div>
-      `;
+      document.getElementById('panel-t2').innerHTML = `<div class="card"><h2>📊 簡報與視覺交付物看板</h2><div class="grid-2">${decks.map(d => `
+        <div class="member-card"><div class="member-head"><strong>${esc(d.id)} · ${esc(d.title)}</strong>
+          <select onchange="updatePackItem('deck','${esc(d.id)}',{status:this.value})">${dStatuses.map(st => `<option value="${st}" ${d.status === st ? 'selected' : ''}>${st}</option>`).join('')}</select></div>
+          <div style="margin:6px 0;"><span class="tag">受眾: ${esc(d.audience)}</span><span class="tag">主題: ${esc(d.theme)}</span><span class="tag">${esc(d.slides_count)} 頁</span><span class="tag">截止 ${esc(d.due_date)}</span></div>
+          <div style="font-size:12px;color:var(--muted);">檔案: <code>${esc(d.file_path || '-')}</code></div>
+          <div style="font-size:12px;color:#fde68a;margin-top:4px;">審校備註: ${esc(d.review_notes || '無')}</div></div>`).join('')}</div></div>`;
 
       const cStatuses = ['draft', 'awaiting_approval', 'sent'];
       document.getElementById('panel-t3').innerHTML = `
         <div class="card"><h2>🚨 待辦與外寄審批提醒</h2>${renderAlertsHtml(audit)}</div>
-        <div class="card"><h2>✉️ 溝通與信件草稿（外寄前須主管核准）</h2><table>
-          <thead><tr><th>ID</th><th>管道</th><th>收件對象</th><th>主旨與摘要</th><th>狀態</th></tr></thead>
-          <tbody>${drafts.map(dr => `<tr>
-            <td><strong>${esc(dr.id)}</strong></td><td><span class="tag">${esc(dr.channel)}</span></td><td>${esc(dr.recipient)}</td>
+        <div class="card"><h2>✉️ 溝通與信件草稿（外寄前須主管核准）</h2><table><thead><tr><th>ID</th><th>管道</th><th>收件對象</th><th>主旨與摘要</th><th>狀態</th></tr></thead><tbody>
+          ${drafts.map(dr => `<tr><td><strong>${esc(dr.id)}</strong></td><td><span class="tag">${esc(dr.channel)}</span></td><td>${esc(dr.recipient)}</td>
             <td><strong>${esc(dr.subject)}</strong><div style="color:var(--muted);font-size:11px;">${esc(dr.summary)}</div></td>
-            <td><select onchange="updatePackItem('draft','${esc(dr.id)}',{status:this.value})">${cStatuses.map(st => `<option value="${st}" ${dr.status === st ? 'selected' : ''}>${st}</option>`).join('')}</select></td>
-          </tr>`).join('')}</tbody>
-        </table></div>
-      `;
+            <td><select onchange="updatePackItem('draft','${esc(dr.id)}',{status:this.value})">${cStatuses.map(st => `<option value="${st}" ${dr.status === st ? 'selected' : ''}>${st}</option>`).join('')}</select></td></tr>`).join('')}</tbody></table></div>`;
 
-      renderMermaidDocPanel('', STATE.briefing_md || '', '', '📰 主管每日簡報與決策備忘（BRIEFING.md）', force);
+      renderMarkdownDocPanel('', STATE.briefing_md || '', '', '📰 主管每日簡報與決策備忘（BRIEFING.md）', force);
     }
 
-    function renderMermaidDocPanel(mermaidDoc, secondDoc, title1, title2, force) {
+    function renderMarkdownDocPanel(doc1, doc2, title1, title2, force) {
+      const sig = doc1 + '||' + doc2;
+      if (!force && sig === LAST_MERMAID_SRC && document.getElementById('panel-t4').innerHTML) return;
+      LAST_MERMAID_SRC = sig;
       let html = '';
-      if (title1) html += `<div class="card"><h2>${esc(title1)}</h2><div id="mermaid-container"></div><pre class="doc-box">${esc(mermaidDoc || '(尚未建立)')}</pre></div>`;
-      if (title2) html += `<div class="card"><h2>${esc(title2)}</h2><pre class="doc-box">${esc(secondDoc || '(尚未建立)')}</pre></div>`;
-      document.getElementById('panel-t4').innerHTML = html;
-      if (force || mermaidDoc !== LAST_MERMAID_SRC) {
-        LAST_MERMAID_SRC = mermaidDoc || '';
-        renderMermaid();
-      }
-    }
-
-    function renderMermaid() {
-      const box = document.getElementById('mermaid-container');
-      if (!box) return;
-      const blocks = [...(LAST_MERMAID_SRC || '').matchAll(/```mermaid\s*([\s\S]*?)```/g)].map(m => m[1].trim());
-      if (!blocks.length) { box.innerHTML = ''; return; }
-      box.innerHTML = blocks.map((b, i) => `<div class="mermaid-wrap"><div class="mermaid" id="mmd-${i}">${esc(b)}</div></div>`).join('');
-      if (window.mermaid) {
-        try { window.mermaid.initialize({ startOnLoad: false, theme: 'dark' }); window.mermaid.run({ nodes: box.querySelectorAll('.mermaid') }); } catch (_) {}
-      }
+      if (title1) html += `<div class="card"><h2>${esc(title1)}</h2><div class="doc-rendered md-body">${renderMarkdown(doc1 || '*(尚未建立)*')}</div></div>`;
+      if (title2) html += `<div class="card"><h2>${esc(title2)}</h2><div class="doc-rendered md-body">${renderMarkdown(doc2 || '*(尚未建立)*')}</div></div>`;
+      const p4 = document.getElementById('panel-t4');
+      p4.innerHTML = html;
+      renderMermaidInside(p4);
     }
 
     refreshState(true);
