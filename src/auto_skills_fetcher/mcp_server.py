@@ -48,13 +48,29 @@ def load_yaml(path: Path) -> dict[str, Any]:
         return yaml.safe_load(fh) or {}
 
 
+# Bundles implemented by a builtin module (see agent_mcp.BUILTIN_MODULES); they serve no
+# registry skills, so skill resolution ignores them.
+BUILTIN_BUNDLES: dict[str, dict] = {
+    "verify": {"builtin": "verify", "description": "TDD+SDD verifier tools (specs, claims, red/green, review)"},
+}
+
+
+def is_builtin(bundle: Any) -> bool:
+    return isinstance(bundle, dict) and bool(bundle.get("builtin"))
+
+
 def load_bundles(path: Path) -> dict[str, dict]:
-    return dict(load_yaml(Path(path)).get("bundles") or {})
+    bundles = dict(load_yaml(Path(path)).get("bundles") or {})
+    for name, entry in BUILTIN_BUNDLES.items():
+        bundles.setdefault(name, dict(entry))
+    return bundles
 
 
 def bundle_skill_names(bundle: dict, packs_cfg: dict) -> list[str]:
     """Skill names of a bundle: ``from_pack`` skills, then explicit ``skills`` entries."""
     names: list[str] = []
+    if is_builtin(bundle):
+        return names
     pack_name = bundle.get("from_pack")
     if pack_name:
         names += [item["name"] for item in resolve_pack_skills(packs_cfg, pack_name)]
@@ -79,6 +95,8 @@ def resolve_bundle_skills(bundle: dict, packs_cfg: dict, db_path: Path) -> list[
     """
     from .pinning import skill_tree_hash
 
+    if is_builtin(bundle):
+        return []
     pins = {str(k): str(v) for k, v in (bundle.get("pins") or {}).items() if v}
     out: list[BundleSkill] = []
     con = sqlite3.connect(f"file:{Path(db_path)}?mode=ro", uri=True)
@@ -217,6 +235,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.bundle not in bundles:
         _log(f"error: unknown bundle '{args.bundle}'. Available bundles: {', '.join(sorted(bundles)) or '(none)'}")
         return 2
+    if is_builtin(bundles[args.bundle]):
+        from .agent_mcp import builtin_module
+
+        module = builtin_module(args.bundle, args.bundles_config)
+        if module != "auto_skills_fetcher.verify.mcp_verify":
+            _log(f"error: unknown builtin for bundle '{args.bundle}'")
+            return 2
+        from .verify.mcp_verify import main as verify_main
+
+        return int(verify_main([]))
     if not Path(args.db).exists():
         _log(f"error: registry not found at {args.db}; run `skillpack sync` first")
         return 2

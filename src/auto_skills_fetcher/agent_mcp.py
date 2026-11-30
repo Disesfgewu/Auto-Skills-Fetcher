@@ -37,7 +37,36 @@ def server_name(bundle: str) -> str:
     return f"{SERVER_PREFIX}{bundle}"
 
 
+# Bundles served by a built-in module instead of `mcp_server` (bundles.yaml: `<name>: {builtin: <key>}`).
+BUILTIN_MODULES = {"verify": "auto_skills_fetcher.verify.mcp_verify"}
+
+
+def builtin_module(bundle: str, bundles_cfg: Path | None = None) -> str | None:
+    """Module serving ``bundle`` if it is a builtin bundle, else None.
+
+    An explicit bundles.yaml entry decides (``builtin: <key>``); a bundle missing from the
+    file falls back to the builtin of the same name.
+    """
+    entry: Any = None
+    if bundles_cfg is not None:
+        try:
+            import yaml
+
+            doc = yaml.safe_load(Path(bundles_cfg).expanduser().read_text(encoding="utf-8")) or {}
+            entry = (doc.get("bundles") or {}).get(bundle)
+        except (OSError, ValueError, AttributeError):
+            entry = None
+    if isinstance(entry, dict):
+        key = entry.get("builtin")
+        return BUILTIN_MODULES.get(str(key)) if key else None
+    return BUILTIN_MODULES.get(bundle)
+
+
 def server_command(bundle: str, db: Path, packs_cfg: Path, bundles_cfg: Path) -> list[str]:
+    module = builtin_module(bundle, bundles_cfg)
+    if module:
+        # Builtin servers use their working directory (the agent's project) as root.
+        return [sys.executable, "-m", module]
     return [
         sys.executable,
         "-m",
