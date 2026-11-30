@@ -12,6 +12,10 @@ requires-python = ">=3.10"
 dependencies = [
     "PyYAML>=6.0",
     "mcp>=2",
+    "starlette",
+    "uvicorn",
+    "anyio",
+    "jsonschema",
 ]
 
 [project.scripts]
@@ -20,3 +24,6 @@ auto-skills-fetcher = "auto_skills_fetcher.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+auto_skills_fetcher = ["web_dist/**/*", "web_dist/*"]
