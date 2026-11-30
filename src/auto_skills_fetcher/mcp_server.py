@@ -15,6 +15,7 @@ from typing import Any
 import yaml
 
 from .pack_manager import bundle_cache_dir, resolve_pack_skills
+from .paths import default_bundles_cfg, default_db
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 MAX_FILE_BYTES = 512_000
@@ -38,6 +39,8 @@ class BundleSkill:
     skill_id: str
     raw_content: str
     files_dir: Path
+    tree_hash: str = ""
+    pending_update: bool = False
 
 
 def load_yaml(path: Path) -> dict[str, Any]:
@@ -49,30 +52,75 @@ def load_bundles(path: Path) -> dict[str, dict]:
     return dict(load_yaml(Path(path)).get("bundles") or {})
 
 
-def resolve_bundle_skills(bundle: dict, packs_cfg: dict, db_path: Path) -> list[BundleSkill]:
+def bundle_skill_names(bundle: dict, packs_cfg: dict) -> list[str]:
+    """Skill names of a bundle: ``from_pack`` skills, then explicit ``skills`` entries."""
+    names: list[str] = []
     pack_name = bundle.get("from_pack")
-    items = resolve_pack_skills(packs_cfg, pack_name)
+    if pack_name:
+        names += [item["name"] for item in resolve_pack_skills(packs_cfg, pack_name)]
+    for entry in bundle.get("skills") or []:
+        if isinstance(entry, dict):
+            entry = entry.get("name") or entry.get("id")
+        if entry:
+            names.append(str(entry))
+    return list(dict.fromkeys(names))
+
+
+def _columns(con: sqlite3.Connection, table: str) -> set[str]:
+    return {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+
+
+def resolve_bundle_skills(bundle: dict, packs_cfg: dict, db_path: Path) -> list[BundleSkill]:
+    """Resolve the skills a bundle serves.
+
+    Pinned skill (``bundle.pins[name]``): serve the registry row whose tree hash matches;
+    if only a different version exists, serve it with a warning and ``pending_update``.
+    Unpinned skill: highest-scoring row that passed the security scan.
+    """
+    from .pinning import skill_tree_hash
+
+    pins = {str(k): str(v) for k, v in (bundle.get("pins") or {}).items() if v}
     out: list[BundleSkill] = []
-    seen: set[str] = set()
     con = sqlite3.connect(f"file:{Path(db_path)}?mode=ro", uri=True)
     try:
-        for item in items:
-            name = item["name"]
-            if name in seen:
-                continue
-            row = con.execute(
-                "SELECT skill_id, name, description, raw_content FROM skills"
-                " WHERE name = ? AND security_passed = 1 ORDER BY score_total DESC LIMIT 1",
+        has_tree = "tree_hash" in _columns(con, "skills")
+        pending_names: set[str] = set()
+        if _columns(con, "pending_updates"):
+            pending_names = {
+                r[0] for r in con.execute("SELECT DISTINCT skill_name FROM pending_updates").fetchall()
+            }
+        tree_col = "tree_hash" if has_tree else "''"
+        for name in bundle_skill_names(bundle, packs_cfg):
+            rows = con.execute(
+                f"SELECT skill_id, name, description, raw_content, {tree_col} FROM skills"
+                " WHERE name = ? AND security_passed = 1 ORDER BY score_total DESC",
                 (name,),
-            ).fetchone()
-            if row is None:
+            ).fetchall()
+            if not rows:
                 _log(f"warning: skill '{name}' not in registry or failed security scan; skipped")
                 continue
-            seen.add(name)
-            out.append(BundleSkill(
-                name=row[1], description=row[2] or "", skill_id=row[0],
-                raw_content=row[3] or "", files_dir=bundle_cache_dir(db_path, row[0]),
-            ))
+            candidates = []
+            for sid, sname, desc, raw, tree in rows:
+                files_dir = bundle_cache_dir(db_path, sid)
+                tree = tree or skill_tree_hash(raw or "", files_dir)
+                candidates.append(BundleSkill(
+                    name=sname, description=desc or "", skill_id=sid, raw_content=raw or "",
+                    files_dir=files_dir, tree_hash=tree,
+                ))
+            pin = pins.get(name)
+            chosen = candidates[0]
+            if pin:
+                match = next((c for c in candidates if c.tree_hash == pin), None)
+                if match is not None:
+                    chosen = match
+                    chosen.pending_update = name in pending_names
+                else:
+                    _log(
+                        f"warning: skill '{name}' is pinned to {pin[:12]} but the registry only has"
+                        f" {chosen.tree_hash[:12]}; serving it until `skillpack bundle approve`"
+                    )
+                    chosen.pending_update = True
+            out.append(chosen)
     finally:
         con.close()
     return out
@@ -82,8 +130,14 @@ def _find(skills: list[BundleSkill], name: str) -> BundleSkill | None:
     return next((s for s in skills if s.name == name), None)
 
 
-def list_skills_impl(skills: list[BundleSkill]) -> list[dict[str, str]]:
-    return [{"name": s.name, "description": s.description} for s in skills]
+def list_skills_impl(skills: list[BundleSkill]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for s in skills:
+        item: dict[str, Any] = {"name": s.name, "description": s.description}
+        if s.pending_update:
+            item["pending_update"] = True
+        out.append(item)
+    return out
 
 
 def load_skill_impl(skills: list[BundleSkill], name: str) -> str:
@@ -128,7 +182,7 @@ def build_server(bundle_name: str, skills: list[BundleSkill]):
     )
 
     @server.tool(description="List skills in this bundle (name and description).")
-    def list_skills() -> list[dict[str, str]]:
+    def list_skills() -> list[dict[str, Any]]:
         return list_skills_impl(skills)
 
     @server.tool(description="Return the full SKILL.md content of a skill.")
@@ -150,9 +204,9 @@ def build_server(bundle_name: str, skills: list[BundleSkill]):
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="skillpack-mcp", description="Serve a skill bundle over MCP stdio.")
     parser.add_argument("--bundle", required=True)
-    parser.add_argument("--db", type=Path, default=_default_path(".skillpack/registry.sqlite"))
+    parser.add_argument("--db", type=Path, default=default_db())
     parser.add_argument("--packs-config", type=Path, default=_default_path("config/packs.yaml"))
-    parser.add_argument("--bundles-config", type=Path, default=_default_path("config/bundles.yaml"))
+    parser.add_argument("--bundles-config", type=Path, default=default_bundles_cfg())
     args = parser.parse_args(argv)
 
     try:

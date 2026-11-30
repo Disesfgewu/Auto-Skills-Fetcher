@@ -20,10 +20,11 @@ from .pack_manager import (
     plan_pack_expansion,
     resolve_agent_targets,
     resolve_pack_skills,
-    save_skill_bundle,
     save_yaml_config,
 )
+from . import paths
 from .parser import compute_content_hash, parse_skill_md
+from .pinning import load_pinned_hashes, store_skill
 from .registry import SkillRegistry
 from .scorer import evaluate_skill
 from .security import scan_skill_security
@@ -42,7 +43,7 @@ def _resolve_default_path(rel_path: str) -> Path:
     return local
 
 
-DEFAULT_DB = _resolve_default_path(".skillpack/registry.sqlite")
+DEFAULT_DB = paths.default_db()
 DEFAULT_PACKS_CFG = _resolve_default_path("config/packs.yaml")
 DEFAULT_SOURCES_CFG = _resolve_default_path("config/sources.yaml")
 
@@ -60,6 +61,25 @@ def _extract_script_texts(extra_files: dict[str, bytes]) -> dict[str, str]:
     return scripts
 
 
+def _store_pinned_aware(
+    reg: SkillRegistry,
+    db_path: str | Path,
+    rec: SkillRecord,
+    extra_files: dict[str, bytes] | None,
+    pins: dict[str, set[str]],
+) -> str:
+    """Upsert a skill, but stage (not overwrite) a new version of a bundle-pinned skill."""
+    outcome = store_skill(reg, db_path, rec, extra_files, pins=pins)
+    if outcome == "pending":
+        print(
+            f"  [PINNED] {rec.name}: new version staged as pending; "
+            f"run 'skillpack bundle approve <bundle> {rec.name}' to adopt it."
+        )
+    elif outcome == "kept-pinned":
+        print(f"  [PINNED] {rec.name}: new version failed the security scan; pinned version kept.")
+    return outcome
+
+
 def _sync_preset_skills(
     packs_cfg: dict,
     sources_cfg: dict,
@@ -70,9 +90,15 @@ def _sync_preset_skills(
     fetch: bool = False,
     crawler: GitHubCrawler | None = None,
     packs_config_path: str | Path | None = None,
+    pins: dict[str, set[str]] | None = None,
 ) -> tuple[int, int]:
-    """Seed or fetch preset pack skills into the local registry and bundle cache."""
+    """Seed or fetch preset pack skills into the local registry and bundle cache.
+
+    Skills pinned in bundles.yaml are never overwritten; newer versions become pending updates.
+    """
     packs = packs_cfg.get("packs", {})
+    if pins is None:
+        pins = load_pinned_hashes(paths.default_bundles_cfg())
     repo_root = (
         Path(packs_config_path).resolve().parents[1]
         if packs_config_path
@@ -157,8 +183,7 @@ def _sync_preset_skills(
                     is_champion=True,
                 )
                 rec.score = evaluate_skill(rec, doc, config=sources_cfg)
-                reg.upsert_skill(rec)
-                save_skill_bundle(bundle_cache_dir(db_path, skill_id), extra_files)
+                _store_pinned_aware(reg, db_path, rec, extra_files, pins)
                 if fetch:
                     print(
                         f"  [LOCAL] {item['name']} ({local_rel}) — "
@@ -196,7 +221,7 @@ def _sync_preset_skills(
                 is_champion=True,
             )
             rec.score = evaluate_skill(rec, doc, config=sources_cfg)
-            reg.upsert_skill(rec)
+            _store_pinned_aware(reg, db_path, rec, None, pins)
             synced += 1
             continue
 
@@ -258,8 +283,7 @@ def _sync_preset_skills(
             is_champion=True,
         )
         rec.score = evaluate_skill(rec, doc, config=sources_cfg)
-        reg.upsert_skill(rec)
-        save_skill_bundle(bundle_cache_dir(db_path, skill_id), extra_files)
+        _store_pinned_aware(reg, db_path, rec, extra_files, pins)
         status_tag = "OK" if sec.passed else "BLOCKED"
         print(
             f"  [{status_tag}] {item['name']} ({item['repo']}) — "
@@ -340,6 +364,7 @@ def _cmd_crawl(args: argparse.Namespace) -> int:
     domains = list(domain_queries.keys()) if args.domain == "all" else [args.domain]
     crawler = GitHubCrawler()
     reg = SkillRegistry(args.db)
+    crawl_pins = load_pinned_hashes(paths.default_bundles_cfg())
     try:
         for dom in domains:
             if dom not in domain_queries:
@@ -392,7 +417,7 @@ def _cmd_crawl(args: argparse.Namespace) -> int:
                     is_champion=False,
                 )
                 rec.score = evaluate_skill(rec, doc, config=sources_cfg)
-                reg.upsert_skill(rec)
+                _store_pinned_aware(reg, args.db, rec, None, crawl_pins)
                 ingested += 1
             print(f"Domain '{dom}': ingested {ingested} unique skills.")
         return 0
@@ -905,6 +930,7 @@ def _cmd_discover(args: argparse.Namespace) -> int:
     domains = list(domain_queries.keys()) if args.domain == "all" else [args.domain]
     crawler = GitHubCrawler()
     reg = SkillRegistry(args.db)
+    discover_pins = load_pinned_hashes(paths.default_bundles_cfg())
     try:
         for dom in domains:
             if dom not in domain_queries:
@@ -998,9 +1024,10 @@ def _cmd_discover(args: argparse.Namespace) -> int:
                         is_champion=False,
                     )
                     rec.score = evaluate_skill(rec, doc, config=sources_cfg)
-                    reg.upsert_skill(rec)
+                    _store_pinned_aware(
+                        reg, args.db, rec, extra_files if sec.passed else None, discover_pins
+                    )
                     if sec.passed:
-                        save_skill_bundle(bundle_cache_dir(args.db, sid), extra_files)
                         ingested += 1
                         print(f"    [SAFE]    {doc.name} (score={rec.score.total}, assets={len(extra_files)})")
                     else:
@@ -1540,27 +1567,93 @@ def _print_mcp_status(action: str, bundle: str, status: dict[str, str]) -> int:
     return 1 if any(v.startswith("failed") for v in status.values()) else 0
 
 
-def _cmd_mcp_install(args: argparse.Namespace) -> int:
-    from .agent_mcp import expand_agents, install
+def _print_mcp_plan(plan: dict[str, dict[str, str]]) -> None:
+    for agent, entry in plan.items():
+        print(f"--- {agent}: {entry.get('path', '')}")
+        print(entry["diff"].rstrip("\n") or "(empty)")
+
+
+def _mcp_paths(args: argparse.Namespace) -> dict[str, Path]:
+    return {
+        "db": Path(args.db),
+        "packs_cfg": Path(args.packs_config),
+        "bundles_cfg": Path(args.bundles_config),
+    }
+
+
+def _cmd_mcp_plan(args: argparse.Namespace) -> int:
+    from .agent_mcp import expand_agents, plan_install
 
     if _mcp_bundles_or_error(args) is None:
         return 2
-    status = install(
-        args.bundle,
-        expand_agents(args.agent),
-        args.scope,
-        db=Path(args.db),
-        packs_cfg=Path(args.packs_config),
-        bundles_cfg=Path(args.bundles_config),
-    )
-    return _print_mcp_status("Install", args.bundle, status)
+    plan = plan_install(args.bundle, expand_agents(args.agent), args.scope, **_mcp_paths(args))
+    if args.json:
+        print(json.dumps(plan, indent=2, ensure_ascii=False))
+    else:
+        _print_mcp_plan(plan)
+    return 0
+
+
+def _cmd_mcp_install(args: argparse.Namespace) -> int:
+    from .agent_mcp import expand_agents, install, install_native_claude, plan_install
+    from .mcp_server import resolve_bundle_skills
+
+    bundles = _mcp_bundles_or_error(args)
+    if bundles is None:
+        return 2
+    agents = expand_agents(args.agent)
+    if args.native and "claude" not in agents:
+        print("--native only applies to claude (use --agent claude or --agent all).", file=sys.stderr)
+        return 2
+    print("Planned config changes:")
+    _print_mcp_plan(plan_install(args.bundle, agents, args.scope, **_mcp_paths(args)))
+    backup: dict[str, str] = {}
+    status = install(args.bundle, agents, args.scope, backup_info=backup, **_mcp_paths(args))
+    if backup:
+        print(f"Backup: {backup['dir']}  (undo: skillpack mcp rollback --backup {backup['ts']})")
+    rc = _print_mcp_status("Install", args.bundle, status)
+    if args.native and backup:
+        skills = resolve_bundle_skills(bundles[args.bundle], load_yaml_config(args.packs_config), Path(args.db))
+        out = install_native_claude(args.bundle, skills, Path(backup["dir"]), scope=args.scope)
+        print(f"Native claude skills -> {out['target']}: {len(out['installed'])} installed")
+        for name in out["skipped_unmanaged"]:
+            print(f"  [SKIPPED] '{name}' exists there and is not managed by skillpack")
+        if out["backup"]:
+            print(f"  Previous managed copies backed up to {out['backup']}")
+    return rc
 
 
 def _cmd_mcp_uninstall(args: argparse.Namespace) -> int:
     from .agent_mcp import expand_agents, uninstall
 
-    status = uninstall(args.bundle, expand_agents(args.agent), args.scope)
+    backup: dict[str, str] = {}
+    status = uninstall(args.bundle, expand_agents(args.agent), args.scope, backup_info=backup)
+    if backup:
+        print(f"Backup: {backup['dir']}  (undo: skillpack mcp rollback --backup {backup['ts']})")
     return _print_mcp_status("Uninstall", args.bundle, status)
+
+
+def _cmd_mcp_rollback(args: argparse.Namespace) -> int:
+    from .agent_mcp import list_backups, rollback
+
+    if not args.backup:
+        backups = list_backups()
+        if not backups:
+            print(f"No backups under {paths.backups_dir()}")
+            return 0
+        print(f"Backups under {paths.backups_dir()}:")
+        for b in backups:
+            print(f"  {b['ts']}  agents: {', '.join(b['agents']) or '(none had a config)'}")
+        return 0
+    try:
+        status = rollback(args.backup)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    print(f"Rolled back skillpack MCP entries from backup '{args.backup}':")
+    for agent, state in status.items():
+        print(f"  {agent}: {state}")
+    return 1 if any(v.startswith("failed") for v in status.values()) else 0
 
 
 def _cmd_mcp_list(args: argparse.Namespace) -> int:
@@ -1577,12 +1670,105 @@ def _cmd_mcp_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _bundles_path(args: argparse.Namespace, *, write: bool) -> Path:
+    if args.bundles_config:
+        return Path(args.bundles_config)
+    return paths.writable_bundles_cfg() if write else paths.default_bundles_cfg()
+
+
+def _cmd_bundle_list(args: argparse.Namespace) -> int:
+    from .mcp_server import resolve_bundle_skills
+    from .pinning import load_bundles_doc
+
+    path = _bundles_path(args, write=False)
+    bundles = load_bundles_doc(path)["bundles"]
+    print(f"Bundles ({path}):")
+    packs_cfg = load_yaml_config(args.packs_config)
+    for name, bundle in sorted(bundles.items()):
+        pins = bundle.get("pins") or {}
+        source = f"from_pack={bundle['from_pack']}" if bundle.get("from_pack") else ""
+        if bundle.get("skills"):
+            source = (source + " " if source else "") + f"skills={len(bundle['skills'])}"
+        line = f"  {name}: {source}, pins={len(pins)}"
+        if Path(args.db).exists():
+            try:
+                skills = resolve_bundle_skills(bundle, packs_cfg, Path(args.db))
+            except Exception as exc:  # noqa: BLE001 - listing must not crash on one bad bundle
+                line += f", error: {exc}"
+            else:
+                pending = [s.name for s in skills if s.pending_update]
+                line += f", served={len(skills)}"
+                if pending:
+                    line += f", pending updates: {', '.join(pending)}"
+        print(line)
+    return 0
+
+
+def _cmd_bundle_pin(args: argparse.Namespace) -> int:
+    from .pinning import pin_bundle
+
+    path = _bundles_path(args, write=True)
+    try:
+        pins = pin_bundle(path, args.bundle, load_yaml_config(args.packs_config), Path(args.db))
+    except KeyError as exc:
+        print(f"Error: {exc.args[0]}", file=sys.stderr)
+        return 2
+    print(f"Pinned {len(pins)} skill(s) of bundle '{args.bundle}' in {path}")
+    for name, h in sorted(pins.items()):
+        print(f"  {name}: {h[:16]}")
+    return 0
+
+
+def _cmd_bundle_approve(args: argparse.Namespace) -> int:
+    from .pinning import approve_skill
+
+    path = _bundles_path(args, write=True)
+    try:
+        new_hash = approve_skill(path, args.bundle, args.skill, load_yaml_config(args.packs_config), Path(args.db))
+    except KeyError as exc:
+        print(f"Error: {exc.args[0]}", file=sys.stderr)
+        return 2
+    print(f"Approved '{args.skill}' in bundle '{args.bundle}': pinned to {new_hash[:16]}")
+    return 0
+
+
+def _cmd_bundle_create(args: argparse.Namespace) -> int:
+    from .pinning import create_bundle
+
+    skills = [x.strip() for x in (args.skills or "").split(",") if x.strip()]
+    path = _bundles_path(args, write=True)
+    try:
+        create_bundle(path, args.name, skills=skills, from_pack=args.from_pack, description=args.description or "")
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    print(f"Created bundle '{args.name}' in {path}")
+    return 0
+
+
+def _cmd_bundle_delete(args: argparse.Namespace) -> int:
+    from .pinning import delete_bundle
+
+    path = _bundles_path(args, write=True)
+    try:
+        delete_bundle(path, args.name)
+    except KeyError as exc:
+        print(f"Error: {exc.args[0]}", file=sys.stderr)
+        return 2
+    print(f"Deleted bundle '{args.name}' from {path}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="skillpack",
         description="Auto-Skills-Fetcher: crawl, score, recommend, and assemble AI Agent Skill packs.",
     )
-    parser.add_argument("--db", default=str(_resolve_default_path(".skillpack/registry.sqlite")), help="Path to SQLite registry.")
+    parser.add_argument(
+        "--db",
+        default=str(paths.default_db()),
+        help="Path to SQLite registry (default: $SKILLPACK_HOME/registry.sqlite or ~/.skillpack/).",
+    )
     parser.add_argument("--packs-config", default=str(_resolve_default_path("config/packs.yaml")), help="Path to packs.yaml.")
     parser.add_argument("--sources-config", default=str(_resolve_default_path("config/sources.yaml")), help="Path to sources.yaml.")
 
@@ -1852,9 +2038,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_clean.add_argument("--project-root", default=".")
     p_clean.set_defaults(func=_cmd_clean)
 
-    p_mcp = sub.add_parser("mcp", help="Serve or install Skills-over-MCP bundles (claude/codex/agy).")
+    p_mcp = sub.add_parser("mcp", help="Serve or install Skills-over-MCP bundles (claude/codex/agy/gemini).")
     mcp_sub = p_mcp.add_subparsers(dest="mcp_command", required=True)
-    bundles_default = str(_resolve_default_path("config/bundles.yaml"))
+    bundles_default = str(paths.default_bundles_cfg())
+    agent_choices = ["claude", "codex", "agy", "gemini", "all"]
 
     p_mcp_serve = mcp_sub.add_parser("serve", help="Run a bundle as a stdio MCP server.")
     p_mcp_serve.add_argument("--bundle", required=True, help="Bundle name from bundles.yaml.")
@@ -1862,24 +2049,64 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp_serve.set_defaults(func=_cmd_mcp_serve)
 
     for action, func, help_text in (
-        ("install", _cmd_mcp_install, "Register skillpack-<bundle> MCP server via each agent's own CLI."),
-        ("uninstall", _cmd_mcp_uninstall, "Remove skillpack-<bundle> MCP server via each agent's own CLI."),
+        ("install", _cmd_mcp_install,
+         "Show the config diff, back up agent configs, then register skillpack-<bundle> via each agent's CLI."),
+        ("uninstall", _cmd_mcp_uninstall, "Back up, then remove skillpack-<bundle> via each agent's own CLI."),
+        ("plan", _cmd_mcp_plan, "Preview the config diff an install would make (changes nothing)."),
     ):
         p = mcp_sub.add_parser(action, help=help_text)
         p.add_argument("--bundle", required=True, help="Bundle name from bundles.yaml.")
-        p.add_argument("--agent", choices=["claude", "codex", "agy", "all"], default="all")
+        p.add_argument("--agent", choices=agent_choices, default="all")
         p.add_argument(
             "--scope",
             choices=["user", "project"],
             default="user",
-            help="Scope for claude (codex/agy always use their user config).",
+            help="Scope for claude/gemini (codex/agy always use their user config).",
         )
         p.add_argument("--bundles-config", default=bundles_default, help="Path to bundles.yaml.")
+        if action == "install":
+            p.add_argument(
+                "--native",
+                action="store_true",
+                help="claude only: also copy the bundle's skills into ~/.claude/skills (or ./.claude/skills).",
+            )
+        if action == "plan":
+            p.add_argument("--json", action="store_true", help="Print the plan as JSON.")
         p.set_defaults(func=func)
+
+    p_mcp_rb = mcp_sub.add_parser("rollback", help="Restore skillpack MCP entries from a config backup.")
+    p_mcp_rb.add_argument("--backup", help="Backup id (timestamp). Omit to list available backups.")
+    p_mcp_rb.set_defaults(func=_cmd_mcp_rollback)
 
     p_mcp_list = mcp_sub.add_parser("list", help="List bundles and resolved skill counts.")
     p_mcp_list.add_argument("--bundles-config", default=bundles_default, help="Path to bundles.yaml.")
     p_mcp_list.set_defaults(func=_cmd_mcp_list)
+
+    p_bundle = sub.add_parser("bundle", help="Manage bundles.yaml: list, create, delete, pin and approve skill versions.")
+    p_bundle.add_argument(
+        "--bundles-config",
+        default=None,
+        help="Path to bundles.yaml (default: $SKILLPACK_HOME/bundles.yaml; seeded from config/bundles.yaml on first write).",
+    )
+    bundle_sub = p_bundle.add_subparsers(dest="bundle_command", required=True)
+    p_b_list = bundle_sub.add_parser("list", help="List bundles, pins and pending updates.")
+    p_b_list.set_defaults(func=_cmd_bundle_list)
+    p_b_pin = bundle_sub.add_parser("pin", help="Pin every served skill of a bundle to its current tree hash.")
+    p_b_pin.add_argument("bundle")
+    p_b_pin.set_defaults(func=_cmd_bundle_pin)
+    p_b_appr = bundle_sub.add_parser("approve", help="Adopt a skill's pending/new version and re-pin it.")
+    p_b_appr.add_argument("bundle")
+    p_b_appr.add_argument("skill")
+    p_b_appr.set_defaults(func=_cmd_bundle_approve)
+    p_b_create = bundle_sub.add_parser("create", help="Create a bundle from skill names and/or a pack.")
+    p_b_create.add_argument("name")
+    p_b_create.add_argument("--skills", help="Comma-separated skill names, e.g. a,b,c.")
+    p_b_create.add_argument("--from-pack", help="Include all skills of this pack.")
+    p_b_create.add_argument("--description", default="")
+    p_b_create.set_defaults(func=_cmd_bundle_create)
+    p_b_del = bundle_sub.add_parser("delete", help="Delete a bundle.")
+    p_b_del.add_argument("name")
+    p_b_del.set_defaults(func=_cmd_bundle_delete)
 
     return parser
 

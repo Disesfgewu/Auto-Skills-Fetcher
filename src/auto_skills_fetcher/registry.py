@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS skills (
     judge_notes TEXT DEFAULT '[]',
     slot TEXT,
     is_champion INTEGER DEFAULT 0,
+    tree_hash TEXT DEFAULT '',
     updated_at TEXT NOT NULL
 );
 
@@ -75,6 +76,14 @@ CREATE TABLE IF NOT EXISTS repo_snapshots (
 );
 
 CREATE INDEX IF NOT EXISTS idx_repo_snapshots_repo ON repo_snapshots(repo, recorded_at DESC);
+
+CREATE TABLE IF NOT EXISTS pending_updates (
+    skill_name TEXT NOT NULL,
+    skill_id TEXT PRIMARY KEY,
+    tree_hash TEXT NOT NULL,
+    raw_content TEXT NOT NULL,
+    fetched_at TEXT NOT NULL
+);
 """
 
 
@@ -86,8 +95,16 @@ class SkillRegistry:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
+        self._migrate_legacy_columns()
         self.conn.executescript(SCHEMA_SQL)
         self.conn.commit()
+
+    def _migrate_legacy_columns(self) -> None:
+        """Add columns introduced after the first release to pre-existing databases."""
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(skills)")}
+        if cols and "tree_hash" not in cols:
+            self.conn.execute("ALTER TABLE skills ADD COLUMN tree_hash TEXT DEFAULT ''")
+            self.conn.commit()
 
     def close(self) -> None:
         self.conn.close()
@@ -98,7 +115,13 @@ class SkillRegistry:
         ).fetchone()
         return row is not None
 
-    def upsert_skill(self, record: SkillRecord) -> None:
+    def upsert_skill(self, record: SkillRecord, *, tree_hash: str | None = None) -> None:
+        """Insert/update a skill. ``tree_hash`` defaults to SKILL.md + the current bundle cache."""
+        if tree_hash is None:
+            from .pack_manager import bundle_cache_dir
+            from .pinning import skill_tree_hash
+
+            tree_hash = skill_tree_hash(record.raw_content, bundle_cache_dir(self.db_path, record.skill_id))
         now = datetime.now(timezone.utc).isoformat()
         sc = record.score or ScoreBreakdown(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
         self.conn.execute(
@@ -109,8 +132,8 @@ class SkillRegistry:
                 days_since_update, license_spdx, has_scripts, has_references,
                 estimated_tokens, security_passed, score_pop, score_fresh, score_struct,
                 score_domain, score_trust, score_total, judge_notes, slot, is_champion,
-                updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                updated_at, tree_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(skill_id) DO UPDATE SET
                 name=excluded.name,
                 description=excluded.description,
@@ -136,7 +159,8 @@ class SkillRegistry:
                 judge_notes=excluded.judge_notes,
                 slot=COALESCE(excluded.slot, skills.slot),
                 is_champion=excluded.is_champion,
-                updated_at=excluded.updated_at
+                updated_at=excluded.updated_at,
+                tree_hash=excluded.tree_hash
             """,
             (
                 record.skill_id,
@@ -168,9 +192,64 @@ class SkillRegistry:
                 record.slot,
                 int(record.is_champion),
                 now,
+                tree_hash,
             ),
         )
         self.conn.commit()
+
+    # ------------------------------------------------------------------ pinning support
+
+    def get_tree_hash(self, skill_id: str) -> str | None:
+        row = self.conn.execute("SELECT tree_hash FROM skills WHERE skill_id = ?", (skill_id,)).fetchone()
+        return None if row is None else str(row["tree_hash"] or "")
+
+    def set_tree_hash(self, skill_id: str, tree_hash: str) -> None:
+        self.conn.execute("UPDATE skills SET tree_hash = ? WHERE skill_id = ?", (tree_hash, skill_id))
+        self.conn.commit()
+
+    def stage_pending_update(self, skill_name: str, skill_id: str, tree_hash: str, raw_content: str) -> None:
+        """Store a newer upstream version of a pinned skill without overwriting the pinned one."""
+        now = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            """
+            INSERT INTO pending_updates (skill_name, skill_id, tree_hash, raw_content, fetched_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(skill_id) DO UPDATE SET skill_name=excluded.skill_name,
+                tree_hash=excluded.tree_hash, raw_content=excluded.raw_content, fetched_at=excluded.fetched_at
+            """,
+            (skill_name, skill_id, tree_hash, raw_content, now),
+        )
+        self.conn.commit()
+
+    def list_pending_updates(self, skill_name: str | None = None) -> list[dict[str, str]]:
+        sql = "SELECT skill_name, skill_id, tree_hash, raw_content, fetched_at FROM pending_updates"
+        params: tuple[object, ...] = ()
+        if skill_name is not None:
+            sql += " WHERE skill_name = ?"
+            params = (skill_name,)
+        return [dict(r) for r in self.conn.execute(sql + " ORDER BY fetched_at", params).fetchall()]
+
+    def discard_pending_update(self, skill_id: str) -> None:
+        self.conn.execute("DELETE FROM pending_updates WHERE skill_id = ?", (skill_id,))
+        self.conn.commit()
+
+    def promote_pending_update(self, skill_id: str) -> bool:
+        """Replace the registry content of ``skill_id`` with its pending version."""
+        from .parser import compute_content_hash
+
+        row = self.conn.execute(
+            "SELECT tree_hash, raw_content FROM pending_updates WHERE skill_id = ?", (skill_id,)
+        ).fetchone()
+        if row is None:
+            return False
+        now = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            "UPDATE skills SET raw_content = ?, content_hash = ?, tree_hash = ?, updated_at = ? WHERE skill_id = ?",
+            (row["raw_content"], compute_content_hash(row["raw_content"]), row["tree_hash"], now, skill_id),
+        )
+        self.conn.execute("DELETE FROM pending_updates WHERE skill_id = ?", (skill_id,))
+        self.conn.commit()
+        return True
 
     def _row_to_record(self, row: sqlite3.Row) -> SkillRecord:
         return SkillRecord(
