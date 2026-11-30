@@ -1,0 +1,239 @@
+from __future__ import annotations
+
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from auto_skills_fetcher.registry import SkillRegistry
+from auto_skills_fetcher.trends import signals as sig
+from auto_skills_fetcher.trends.store import Snapshot, TrendScore, TrendStore
+
+NOW = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+
+
+def _snap(days_ago: float, stars: int, forks: int = 0) -> Snapshot:
+    return Snapshot(
+        repo="o/r",
+        ts=NOW - timedelta(days=days_ago),
+        stars=stars,
+        forks=forks,
+        watchers=0,
+        open_issues=0,
+        pushed_at=None,
+    )
+
+
+def _signals(repo: str, **kw) -> sig.RepoSignals:
+    base = dict(
+        repo=repo,
+        age_days=400,
+        stars=1000,
+        forks=100,
+        stars_d7=10.0,
+        stars_d30=40.0,
+        stars_estimated=False,
+        forks_d7=1,
+        forks_d30=4,
+        commits_4w=5,
+        hn_points=0,
+        lists_count=0,
+        newly_listed=False,
+        skill_last_commit_days={},
+    )
+    base.update(kw)
+    return sig.RepoSignals(**base)
+
+
+class DeltaTests(unittest.TestCase):
+    def test_delta_none_on_cold_start_and_interpolates(self):
+        # Single snapshot: cold start -> None (never 0).
+        self.assertIsNone(sig.delta([_snap(0, 100)], "stars", 7, now=NOW))
+        # History not old enough -> None.
+        self.assertIsNone(sig.delta([_snap(3, 90), _snap(0, 100)], "stars", 7, now=NOW))
+        # Exact snapshot at 7 days.
+        snaps = [_snap(10, 50), _snap(7, 70), _snap(0, 100)]
+        self.assertAlmostEqual(sig.delta(snaps, "stars", 7, now=NOW), 30.0)
+        # Interpolation between 10d (40) and 4d (100): at 7d -> 70; latest 130 -> +60.
+        snaps = [_snap(4, 100), _snap(10, 40), _snap(0, 130)]  # unsorted on purpose
+        self.assertAlmostEqual(sig.delta(snaps, "stars", 7, now=NOW), 60.0)
+        # Works for other fields.
+        snaps = [_snap(8, 0, forks=2), _snap(0, 0, forks=12)]
+        self.assertAlmostEqual(sig.delta(snaps, "forks", 8, now=NOW), 10.0)
+
+    def test_fork_window_counts(self):
+        ats = [NOW - timedelta(days=d) for d in (0.5, 3, 6.9, 8, 20, 29.9, 31, 400)]
+        self.assertEqual(sig.fork_window_counts(ats, NOW), {"d7": 3, "d30": 6})
+        self.assertEqual(sig.fork_window_counts([], NOW), {"d7": 0, "d30": 0})
+
+    def test_estimate_star_delta(self):
+        self.assertAlmostEqual(sig.estimate_star_delta(5, 1000, 100), 50.0)
+        # No forks: ratio uses max(forks, 1), never divides by zero.
+        self.assertAlmostEqual(sig.estimate_star_delta(0, 1000, 0), 0.0)
+
+
+class ScoringTests(unittest.TestCase):
+    def test_cohort_boundaries(self):
+        self.assertEqual(sig.cohort(0), "new")
+        self.assertEqual(sig.cohort(30), "new")
+        self.assertEqual(sig.cohort(31), "young")
+        self.assertEqual(sig.cohort(180), "young")
+        self.assertEqual(sig.cohort(181), "mature")
+
+    def test_hot_score_formula(self):
+        import math
+
+        s = _signals("a/b", stars_d7=100.0, forks_d7=10, commits_4w=20, hn_points=50)
+        expected = (
+            1.0 * math.log1p(100) + 0.6 * math.log1p(10) + 0.3 * math.log1p(20) + 0.4 * math.log1p(50)
+        )
+        self.assertAlmostEqual(sig.hot_score(s), expected)
+
+    def test_rising_prefers_accelerating_young_repo_over_big_old_repo(self):
+        old = _signals("big/old", age_days=1500, stars=100_000, forks=9000, stars_d7=300.0, stars_d30=1500.0)
+        new = _signals("small/new", age_days=20, stars=800, forks=40, stars_d7=500.0, stars_d30=600.0)
+        scores = sig.rising_scores([old, new])
+        self.assertGreater(scores["small/new"], scores["big/old"])
+
+    def test_small_cohort_falls_back_to_global(self):
+        # 5 mature repos form a valid cohort; 1 new repo alone (n<5) -> global stats.
+        mature = [
+            _signals(f"m/{i}", age_days=1000, stars_d7=float(10 + i * 5), stars_d30=float(60 + i * 10))
+            for i in range(5)
+        ]
+        lonely = _signals("n/0", age_days=5, stars_d7=40.0, stars_d30=60.0)
+        scores = sig.rising_scores(mature + [lonely])
+        # Global z-score must be finite and non-zero (not divide-by-zero / not 0 by default).
+        self.assertTrue(all(map(lambda v: v == v, scores.values())))  # no NaN
+        self.assertNotEqual(scores["n/0"], 0.0)
+        # Compare with explicit global computation for the lonely repo.
+        everyone = mature + [lonely]
+        g = sig.rising_scores(everyone, min_cohort=10**6)  # force global for all
+        self.assertAlmostEqual(scores["n/0"], g["n/0"])
+        # Mature cohort uses its own stats, which differ from global.
+        self.assertNotAlmostEqual(scores["m/0"], g["m/0"])
+
+    def test_single_sample_no_division_by_zero(self):
+        scores = sig.rising_scores([_signals("only/one")])
+        self.assertEqual(scores, {"only/one": 0.0})
+        self.assertEqual(sig.rising_scores([]), {})
+
+    def test_suspicious_star_burst_without_activity(self):
+        s = _signals("x/burst", stars_d7=500.0, forks_d7=0, commits_4w=0)
+        reason = sig.suspicious(s, {})
+        self.assertIsNotNone(reason)
+        self.assertIn("可疑", reason)
+        self.assertIn("500", reason)
+        # Normal activity -> not suspicious.
+        ok = _signals("x/ok", stars_d7=500.0, forks_d7=3, commits_4w=0)
+        self.assertIsNone(sig.suspicious(ok, {}))
+
+    def test_suspicious_ratio_above_cohort_p99(self):
+        pool = [_signals(f"p/{i}", stars=1000 + i, forks=100) for i in range(100)]
+        weird = _signals("w/eird", stars=50_000, forks=10)
+        ratios = sig.cohort_ratios(pool + [weird])
+        self.assertIn("可疑", sig.suspicious(weird, ratios) or "")
+        self.assertIsNone(sig.suspicious(pool[50], ratios))
+
+    def test_reason_marks_estimated(self):
+        s = _signals(
+            "e/st",
+            age_days=40,
+            stars_d7=420.0,
+            stars_d30=(420.0 / 7) * 30 / 3.1,
+            stars_estimated=True,
+            lists_count=2,
+            newly_listed=True,
+        )
+        score = sig.label_and_explain(s, hot=9.0, rising=2.0, hot_cut=5.0, rising_cut=1.0, now=NOW)
+        self.assertIsInstance(score, TrendScore)
+        self.assertTrue(score.estimated)
+        self.assertIn("估計", score.reason)
+        self.assertIn("7 天 +420 stars（估計）", score.reason)
+        self.assertIn("3.1 倍", score.reason)
+        self.assertIn("2 份 awesome list", score.reason)
+        self.assertEqual(set(score.labels), {"hot", "rising", "new"})
+        self.assertTrue(score.evidence["estimated"])
+        self.assertEqual(score.evidence["url"], "https://github.com/e/st")
+        self.assertEqual(score.scanned_at, NOW)
+
+        # Not estimated -> no 估計 marker; old repo never labelled rising.
+        s2 = _signals("o/ld", age_days=900, stars_d7=420.0, stars_d30=1000.0)
+        score2 = sig.label_and_explain(s2, hot=9.0, rising=2.0, hot_cut=5.0, rising_cut=1.0, now=NOW)
+        self.assertFalse(score2.estimated)
+        self.assertNotIn("估計", score2.reason)
+        self.assertNotIn("rising", score2.labels)
+
+    def test_suspicious_label_lowers_scores(self):
+        s = _signals("x/burst", age_days=10, stars_d7=500.0, stars_d30=500.0, forks_d7=0, commits_4w=0)
+        score = sig.label_and_explain(s, hot=9.0, rising=2.0, hot_cut=5.0, rising_cut=1.0, now=NOW)
+        self.assertIn("suspicious", score.labels)
+        self.assertIn("可疑", score.reason)
+        self.assertLess(score.hot, 9.0)
+        self.assertLess(score.rising, 2.0)
+
+
+class StoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "registry.sqlite"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_coexists_with_registry_tables(self):
+        SkillRegistry(self.db)
+        store = TrendStore(self.db)
+        TrendStore(self.db)  # idempotent
+        with sqlite3.connect(self.db) as conn:
+            names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        self.assertTrue({"skills", "trend_snapshots", "trend_scores", "trend_list_membership"} <= names)
+        store.record_snapshot("o/r", 10, 1, 2, 3, "2026-11-01T00:00:00Z", ts=NOW)
+        SkillRegistry(self.db)  # registry still opens fine afterwards
+
+    def test_snapshots_roundtrip_sorted(self):
+        store = TrendStore(self.db)
+        store.record_snapshot("o/r", 20, 2, 0, 0, None, ts=NOW)
+        store.record_snapshot("o/r", 10, 1, 0, 0, None, ts=NOW - timedelta(days=7))
+        store.record_snapshot("x/y", 99, 9, 0, 0, None, ts=NOW)
+        snaps = store.snapshots("o/r")
+        self.assertEqual([s.stars for s in snaps], [10, 20])
+        self.assertEqual(snaps[-1].ts, NOW)
+        self.assertAlmostEqual(sig.delta(snaps, "stars", 7, now=NOW), 10.0)
+        # default ts is "now" and timezone-aware
+        store.record_snapshot("z/z", 1, 0, 0, 0, None)
+        self.assertIsNotNone(store.snapshots("z/z")[0].ts.tzinfo)
+
+    def test_scores_upsert_and_top(self):
+        store = TrendStore(self.db)
+        mk = lambda repo, hot, rising, labels: TrendScore(  # noqa: E731
+            repo=repo, hot=hot, rising=rising, labels=labels, reason="理由",
+            evidence={"n": 1}, estimated=False, scanned_at=NOW,
+        )
+        store.upsert_score(mk("a/a", 5.0, 0.1, ["hot"]))
+        store.upsert_score(mk("b/b", 3.0, 2.5, ["rising", "new"]))
+        store.upsert_score(mk("c/c", 1.0, 1.0, ["rising"]))
+        store.upsert_score(mk("a/a", 7.0, 0.2, ["hot"]))  # update, not duplicate
+        self.assertEqual([s.repo for s in store.top(None, 10)], ["a/a", "b/b", "c/c"])
+        self.assertEqual(store.top(None, 10)[0].hot, 7.0)
+        self.assertEqual([s.repo for s in store.top("rising", 10)], ["b/b", "c/c"])
+        self.assertEqual([s.repo for s in store.top("new", 10)], ["b/b"])
+        self.assertEqual(len(store.top(None, 1)), 1)
+        got = store.top("new", 1)[0]
+        self.assertEqual(got.evidence, {"n": 1})
+        self.assertEqual(got.labels, ["rising", "new"])
+        self.assertEqual(got.scanned_at, NOW)
+
+    def test_list_membership_keeps_earliest(self):
+        store = TrendStore(self.db)
+        d1 = NOW - timedelta(days=10)
+        store.record_list_membership("awesome/a", "o/r", NOW)
+        store.record_list_membership("awesome/a", "o/r", d1)
+        store.record_list_membership("awesome/b", "o/r", NOW)
+        self.assertEqual(store.lists_for("o/r"), [("awesome/a", d1), ("awesome/b", NOW)])
+        self.assertEqual(store.lists_for("none/x"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
