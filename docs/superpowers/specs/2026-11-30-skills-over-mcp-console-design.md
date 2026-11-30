@@ -276,3 +276,55 @@ foo / login   ✅ 已驗證   8 項主張全部由系統在乾淨環境重現 ·
 - JUnit XML 以外的結果格式要不要支援。
 - 雜湊鏈的具體欄位格式。
 - token 預估方式（沿用 `SkillDocument.estimated_tokens` 即可）。
+
+## 8. 補充：趨勢雷達（自動找出當紅與上升中的 skills）
+
+**【使用者】** 系統要能自動找出 GitHub 上目前當紅、或正在上升的 skills。這是原設計沒有的部分，也是難度最高的部分。
+
+### 8.1 已查證的限制（2026-11-30 實測）
+
+- GitHub 的 stargazer 清單已經拿不到：GraphQL 的 `stargazers` 回傳 `totalCount: 0`，REST 的 `/stargazers` 回傳 404。所以**無法回推過去的 star 曲線**，star 速度只能靠系統自己定期記錄快照。
+- 拿得到的資料：
+  - `forks?sort=newest` 附有每個 fork 的建立時間，因此第一次掃描就能算出最近 7 天和 30 天的 fork 數，作為冷啟動時的上升訊號。
+  - `stats/participation` 提供每週 commit 數。
+  - `search/repositories` 支援 `topic:`、`created:`、`pushed:` 篩選。例如 `topic:agent-skills` 約有 1 萬個 repo。
+  - HN Algolia 公開 API。
+- 速率限制：search 每分鐘 30 次，code search 每分鐘 10 次，core 與 GraphQL 每小時 5000 次。所有呼叫都要經過預算控制，並沿用既有的 ETag 快取。
+
+### 8.2 候選來源（每個來源都是一個可插拔的 adapter）【決定】
+
+| 代號 | 來源 | 取得方式 |
+|---|---|---|
+| S1 | topic 搜尋 | `topic:` 搜尋，topic 包含 agent-skills、claude-skills、claude-code-skills、agent-skill、codex-skills、gemini-skills、claude-plugin、claude-code-plugin；依 created 日期切成每週一段，避開單次查詢最多 1000 筆的上限；依 stars 排序 |
+| S2 | 關鍵字 repo 搜尋 | 沿用既有的 `build_trending_repo_queries` |
+| S3 | 程式碼搜尋 | `filename:SKILL.md` 依檔案大小分段，沿用既有程式 |
+| S4 | awesome list 差異 | 比較 `sources.yaml` 中 curated 清單的 README 目前版本與 N 天前的版本，新增的 GitHub 連結算「新收錄」；同時統計每個 repo 被幾份清單收錄 |
+| S5 | plugin marketplace | 程式碼搜尋 `filename:marketplace.json path:.claude-plugin`，解析其中列出的 repo |
+| S6 | HN | Algolia 搜尋近 N 天內含 github.com 連結、且與 skills 相關的文章，記錄分數 |
+
+範圍限定為 SKILL.md 格式的 skills，包含 plugin marketplace 中附帶的 skills；不收 MCP server 本身，也不收 Cursor rules。
+
+### 8.3 訊號與評分【決定】
+
+- **快照**：每次掃描都記錄 `trend_snapshots(repo, ts, stars, forks, watchers, open_issues, pushed_at)`。star 的 1、7、30 天差值由快照計算；歷史不足時，改用「fork 7 天新增數 × 該 repo 的 stars/forks 比例」估算，並標成「估計」。
+- **當紅分數（hot）**：近 7 天 star 增量（取 log）、近 7 天 fork 增量、近 4 週 commit 數、HN 分數，四者加權。
+- **上升分數（rising）**：
+  - 加速度：近 7 天速率 ÷ 近 30 天平均速率。
+  - 同群比較：依 repo 年齡分成 0–30 天、31–180 天、180 天以上三組，在組內計算 z-score，避免老牌大 repo 永遠排在前面。
+- **skill 層級**：大型合集 repo 中的每個 SKILL.md，額外取「最後一次 commit 日期」與「近 30 天 commit 數」（只對前 N 名候選查詢，控制 API 用量）。這樣同一個 repo 裡最近有人在改的 skill 會排在前面。
+- **收錄訊號**：被收錄的清單數，以及最近是否新被收錄。
+- **防灌星**：拿不到 stargazer 資料，所以改用異常偵測。以下兩種情況會標為「⚠️ 可疑」並降低分數：
+  - stars/forks 比例落在同群第 99 百分位以上。
+  - star 暴增，但 fork、commit、issue 幾乎沒有變化。
+- **標籤**：🔥 當紅（hot 前段）、📈 上升中（rising 前段且年齡小於 180 天）、🆕 新收錄（S4）、⚠️ 可疑。
+- **白話說明**：每個入選項目都附一行理由與數字，例如「7 天 +420 stars（估計），是 30 天平均的 3.1 倍；新被 2 份 awesome list 收錄」，並附上原始資料連結，方便自行查證。
+
+### 8.4 流程與整合
+
+- `skillpack trends scan`：執行所有來源，記錄快照、計算分數。
+  - 前 N 名進入既有流程：抓取 SKILL.md、安全掃描、五維評分、寫入 registry（新增 trend 欄位）、新舊 skill 比較。
+  - 結果寫入 `trend_scores`。
+- `skillpack trends top [--label rising|hot|new] [--json]`
+- `skillpack trends schedule --daily`：在 macOS 安裝 launchd 排程，在其他系統印出 cron 設定。必須有每日排程，star 歷史才會開始累積。
+- 前端新增「趨勢雷達」頁，提供各標籤的排行、理由、連結，以及「加入 bundle」按鈕，按下後走 plan、diff、apply 的確認流程。**系統絕不自動安裝。**
+- 準確度驗證：等快照累積 14 天以上後，`skillpack trends backtest` 會用 14 天前的資料計算當時的 rising 排名，再對照這 14 天實際的 star 增量，算出前 20 名的命中率，並寫進報告。不能宣稱準確度高於實測的命中率。
