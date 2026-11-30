@@ -368,3 +368,41 @@ textarea.input { width: 100%; resize: vertical; }
   .drawer { width: 100%; }
 }
 .form-grid label > input[type="checkbox"] { align-self: flex-start; }
+
+/* ---------- Trends ---------- */
+.toolbar.between { justify-content: space-between; }
+.tabs { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; max-width: 100%; }
+.tab {
+  border: 1px solid var(--border); background: var(--surface); border-radius: 999px;
+  padding: 4px 12px; min-height: 32px; cursor: pointer; white-space: nowrap; font-size: 13px;
+}
+.tab:hover { background: var(--surface-2); }
+.tab.active { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 40%, transparent); color: var(--accent); font-weight: 600; }
+.note code { white-space: nowrap; }
+.trend-table td { vertical-align: top; }
+.trend-table .rank { font-weight: 700; color: var(--text-muted); width: 2.5em; }
+.trend-main { min-width: 220px; }
+.trend-main a.cell-title { text-decoration: none; }
+.trend-main a.cell-title:hover { text-decoration: underline; }
+.trend-badges { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0; }
+.trend-badges .badge + .badge { margin-left: 0; }
+.trend-reason { margin: 2px 0 4px; font-size: 13px; word-break: break-word; }
+.trend-links { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.trend-paths { font-size: 12px; max-width: 260px; }
+.trend-paths code { display: block; word-break: break-all; }
+.trend-table tr.is-estimated td { background: color-mix(in srgb, var(--warn-soft) 45%, transparent); }
+.trend-table tr.is-suspicious td:first-child { box-shadow: inset 3px 0 0 var(--bad); }
+.show-sm { display: none; }
+.tag-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.tag-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.radio-list { border: 1px solid var(--border); border-radius: 6px; margin: 0; padding: 6px 10px 8px; display: flex; flex-direction: column; }
+.radio-list label { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; align-items: start; padding: 6px 0; cursor: pointer; }
+.radio-list label + label { border-top: 1px solid var(--border); }
+.radio-list input { margin-top: 4px; }
+.radio-list .cell-sub { display: block; }
+
+@media (max-width: 720px) {
+  .show-sm { display: block; margin-top: 4px; }
+  .trend-main { min-width: 0; }
+  .toolbar.between > .btn { flex: none; }
+}

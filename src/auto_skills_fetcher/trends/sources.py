@@ -32,7 +32,7 @@ GH_HEADERS = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "
 SEARCH_CAP = 1000
 MAX_SPLIT_DEPTH = 6
 FORK_WINDOW_DAYS = 30
-MAX_FORK_PAGES = 5
+MAX_FORK_PAGES = 10  # 1000 forks; viral new repos exceed 500 in a week
 
 DEFAULT_TOPICS = (
     "agent-skills",

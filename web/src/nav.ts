@@ -1,6 +1,7 @@
 export const PAGES = [
   { id: 'catalog', label: 'Catalog', sub: '技能目錄', icon: '◎' },
   { id: 'bundles', label: 'Bundles', sub: '技能組合', icon: '▦' },
+  { id: 'trends', label: 'Trends', sub: '趨勢雷達', icon: '◬' },
   { id: 'agents', label: 'Agents', sub: '安裝狀態', icon: '⇄' },
   { id: 'inspector', label: 'Inspector', sub: 'MCP 檢視', icon: '⌕' },
   { id: 'receipts', label: 'Receipts', sub: '驗證收據', icon: '✓' },

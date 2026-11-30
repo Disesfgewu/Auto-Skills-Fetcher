@@ -7,6 +7,7 @@ import Agents from './pages/Agents';
 import Inspector from './pages/Inspector';
 import Receipts from './pages/Receipts';
 import Updates from './pages/Updates';
+import Trends from './pages/Trends';
 import { navigate, PAGES, parseHash, type Route } from './nav';
 
 function SummaryStrip({ data, error, loading }: { data: ProjectReceipts[] | null; error: string | null; loading: boolean }) {
@@ -132,6 +133,7 @@ export default function App() {
         <main className="content">
           {route.page === 'catalog' && <Catalog />}
           {route.page === 'bundles' && <Bundles />}
+          {route.page === 'trends' && <Trends />}
           {route.page === 'agents' && <Agents />}
           {route.page === 'inspector' && <Inspector initialBundle={route.params.get('bundle') ?? ''} />}
           {route.page === 'receipts' && <Receipts focusProject={route.params.get('project') ?? ''} onChanged={receipts.reload} />}

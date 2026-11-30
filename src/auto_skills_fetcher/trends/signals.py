@@ -23,6 +23,9 @@ BURST_STARS_D7 = 200
 SUSPICIOUS_HOT_FACTOR = 0.5
 SUSPICIOUS_RISING_PENALTY = 1.0
 MIN_ACCEL = 0.01  # keeps log(a) finite when stars_d7 == 0
+# Younger than this with fork-estimated deltas: the 7d and 30d numbers come from the
+# same handful of forks, so their ratio ("acceleration") is meaningless.
+COLD_START_DAYS = 14
 
 
 def _utcnow() -> datetime:
@@ -111,6 +114,7 @@ class RepoSignals:
     lists_count: int
     newly_listed: bool
     skill_last_commit_days: dict[str, int] = field(default_factory=dict)
+    forks_truncated: bool = False
 
 
 def cohort(age_days: float) -> str:
@@ -134,9 +138,31 @@ def hot_score(s: RepoSignals) -> float:
     )
 
 
+def _window(age_days: float, days: int) -> float:
+    """A ``days`` window clipped to the repo's age (at least one day)."""
+    return float(max(min(float(age_days), float(days)), 1.0))
+
+
 def acceleration(s: RepoSignals) -> float:
-    """7-day star rate divided by 30-day average rate."""
-    return (_nz(s.stars_d7) / 7.0) / max(_nz(s.stars_d30) / 30.0, 0.1)
+    """7-day star rate divided by the 30-day average rate.
+
+    Both windows are clipped to the repo's age: a 20-day-old repo's "30-day"
+    average is stars_d30 / 20, otherwise every young repo with all of its stars
+    inside the last week would show the artificial 30/7 ≈ 4.3 multiple.
+    """
+    rate7 = _nz(s.stars_d7) / _window(s.age_days, 7)
+    rate30 = _nz(s.stars_d30) / _window(s.age_days, 30)
+    return rate7 / max(rate30, 0.1)
+
+
+def is_cold_start(s: RepoSignals) -> bool:
+    """Too young (and only fork-estimated) for a meaningful acceleration."""
+    return bool(s.stars_estimated) and s.age_days < COLD_START_DAYS
+
+
+def age_normalized_rate(s: RepoSignals) -> float:
+    """Recent daily star rate: stars_d7 over min(age, 7) days."""
+    return _nz(s.stars_d7) / _window(s.age_days, 7)
 
 
 def _stats(values: Sequence[float]) -> tuple[float, float]:
@@ -155,33 +181,42 @@ def _z(value: float, stats: tuple[float, float]) -> float:
 def rising_scores(signals: Sequence[RepoSignals], min_cohort: int = MIN_COHORT) -> dict[str, float]:
     """z(log1p(stars_d7)) + z(log(acceleration)), z computed within the age cohort.
 
+    Cold-start repos (see ``is_cold_start``) replace the acceleration term with
+    z(log1p(age-normalized daily rate)), and are left out of the acceleration
+    statistics, since their acceleration is an artifact of the fork estimate.
     Cohorts with fewer than ``min_cohort`` samples use global statistics instead.
-    Zero variance yields z = 0 (no division by zero).
+    Zero variance (or no samples) yields z = 0 (no division by zero).
     """
     if not signals:
         return {}
+    cold = {s.repo for s in signals if is_cold_start(s)}
     feats = {
-        s.repo: (math.log1p(_nz(s.stars_d7)), math.log(max(acceleration(s), MIN_ACCEL)))
+        s.repo: (
+            math.log1p(_nz(s.stars_d7)),
+            math.log(max(acceleration(s), MIN_ACCEL)),
+            math.log1p(age_normalized_rate(s)),
+        )
         for s in signals
     }
-    global_stats = (
-        _stats([f[0] for f in feats.values()]),
-        _stats([f[1] for f in feats.values()]),
-    )
+
+    def stats_for(repos: Sequence[str]) -> tuple[tuple[float, float], ...]:
+        warm = [r for r in repos if r not in cold]
+        return (
+            _stats([feats[r][0] for r in repos]),
+            _stats([feats[r][1] for r in warm]) if warm else (0.0, 0.0),
+            _stats([feats[r][2] for r in repos]),
+        )
+
+    global_stats = stats_for(list(feats))
     groups: dict[str, list[str]] = {}
     for s in signals:
         groups.setdefault(cohort(s.age_days), []).append(s.repo)
     out: dict[str, float] = {}
     for repos in groups.values():
-        if len(repos) >= min_cohort:
-            stats = (
-                _stats([feats[r][0] for r in repos]),
-                _stats([feats[r][1] for r in repos]),
-            )
-        else:
-            stats = global_stats
+        stats = stats_for(repos) if len(repos) >= min_cohort else global_stats
         for r in repos:
-            out[r] = _z(feats[r][0], stats[0]) + _z(feats[r][1], stats[1])
+            second = _z(feats[r][2], stats[2]) if r in cold else _z(feats[r][1], stats[1])
+            out[r] = _z(feats[r][0], stats[0]) + second
     return out
 
 
@@ -273,18 +308,23 @@ def label_and_explain(
     if suspicious_reason:
         labels.append("suspicious")
 
-    accel = acceleration(s)
+    cold = is_cold_start(s)
+    accel = None if cold else acceleration(s)
     est = "（估計）" if s.stars_estimated else ""
+    # Fork list hit the pagination cap: counts (and estimates built on them) are lower bounds.
+    ge = "≥" if s.forks_truncated else ""
     parts: list[str] = []
     if s.stars_d7 is None:
         parts.append("7 天 star 增量未知（快照不足）")
     else:
-        text = f"7 天 +{_fmt_num(_nz(s.stars_d7))} stars{est}"
-        if s.stars_d30 is not None and _nz(s.stars_d30) > 0:
+        text = f"7 天 {ge if s.stars_estimated else ''}+{_fmt_num(_nz(s.stars_d7))} stars{est}"
+        if cold:
+            text += f"，上線僅 {s.age_days} 天，尚無法計算加速度"
+        elif s.stars_d30 is not None and _nz(s.stars_d30) > 0:
             text += f"，是 30 天平均的 {accel:.1f} 倍"
         parts.append(text)
     if s.forks_d7:
-        parts.append(f"7 天新增 {s.forks_d7} 個 fork")
+        parts.append(f"7 天新增 {ge}{s.forks_d7} 個 fork")
     if s.commits_4w:
         parts.append(f"近 4 週 {s.commits_4w} 次 commit")
     if s.hn_points:
@@ -312,7 +352,10 @@ def label_and_explain(
         "stars_d30": s.stars_d30,
         "stars_estimated": s.stars_estimated,
         "estimated": s.stars_estimated,
-        "acceleration": round(accel, 4),
+        "acceleration": None if accel is None else round(accel, 4),
+        "cold_start": cold,
+        "age_normalized_rate": round(age_normalized_rate(s), 4),
+        "forks_truncated": bool(s.forks_truncated),
         "forks_d7": s.forks_d7,
         "forks_d30": s.forks_d30,
         "commits_4w": s.commits_4w,

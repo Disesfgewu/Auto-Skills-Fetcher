@@ -174,6 +174,59 @@ class ScoringTests(unittest.TestCase):
         self.assertLess(score.rising, 2.0)
 
 
+
+class ColdStartTests(unittest.TestCase):
+    """Repos younger than 30 days with fork-estimated deltas (stars_d30 == stars_d7)."""
+
+    def test_acceleration_window_uses_age_not_30_days(self):
+        # 20-day-old repo, all stars in the last 7 days: 30d average rate must be
+        # stars_d30 / 20 (not / 30), so acceleration is 20/7, not 30/7.
+        s = _signals("y/oung", age_days=20, stars_d7=100.0, stars_d30=100.0, stars_estimated=True)
+        self.assertAlmostEqual(sig.acceleration(s), 20 / 7, places=4)
+        # Mature repos keep the 30-day window.
+        m = _signals("m/ature", age_days=400, stars_d7=70.0, stars_d30=90.0)
+        self.assertAlmostEqual(sig.acceleration(m), (70 / 7) / (90 / 30), places=4)
+
+    def test_cold_start_reason_has_no_multiple(self):
+        s = _signals("c/old", age_days=10, stars=606, forks=60, stars_d7=500.0, stars_d30=500.0,
+                     stars_estimated=True, forks_d7=50, forks_d30=50)
+        score = sig.label_and_explain(s, hot=9.0, rising=2.0, hot_cut=5.0, rising_cut=1.0, now=NOW)
+        self.assertNotIn("倍", score.reason)
+        self.assertNotIn("4.3", score.reason)
+        self.assertIn("上線僅 10 天，尚無法計算加速度", score.reason)
+        self.assertIsNone(score.evidence["acceleration"])
+        self.assertTrue(score.evidence["cold_start"])
+        # Same numbers but measured from snapshots (not estimated) -> a multiple is shown.
+        s2 = _signals("w/arm", age_days=10, stars_d7=500.0, stars_d30=500.0, stars_estimated=False)
+        score2 = sig.label_and_explain(s2, hot=9.0, rising=2.0, hot_cut=5.0, rising_cut=1.0, now=NOW)
+        self.assertNotIn("尚無法計算加速度", score2.reason)
+
+    def test_cold_start_rising_ignores_acceleration(self):
+        base = [
+            _signals(f"n/{i}", age_days=20 + i, stars_d7=float(20 + 10 * i), stars_d30=float(60 + 15 * i))
+            for i in range(5)
+        ]
+        cold_a = _signals("c/a", age_days=9, stars_d7=300.0, stars_d30=300.0, stars_estimated=True)
+        cold_b = _signals("c/a", age_days=9, stars_d7=300.0, stars_d30=2000.0, stars_estimated=True)
+        ra = sig.rising_scores(base + [cold_a])
+        rb = sig.rising_scores(base + [cold_b])
+        # stars_d30 (hence acceleration) must not move the cold-start repo's rising score.
+        self.assertAlmostEqual(ra["c/a"], rb["c/a"])
+        # And a strong cold-start repo still ranks at the top of its cohort.
+        self.assertEqual(max(ra, key=ra.get), "c/a")
+
+    def test_truncated_forks_shows_lower_bound(self):
+        s = _signals("v/iral", age_days=5, stars=606, forks=1000, stars_d7=1000.0, stars_d30=1000.0,
+                     stars_estimated=True, forks_d7=1000, forks_d30=1000, forks_truncated=True)
+        score = sig.label_and_explain(s, hot=9.0, rising=2.0, hot_cut=5.0, rising_cut=1.0, now=NOW)
+        self.assertIn("7 天 ≥+1000 stars（估計）", score.reason)
+        self.assertIn("7 天新增 ≥1000 個 fork", score.reason)
+        self.assertTrue(score.evidence["forks_truncated"])
+        s2 = _signals("v/ok", forks_d7=3)
+        score2 = sig.label_and_explain(s2, hot=1.0, rising=0.0, hot_cut=5.0, rising_cut=1.0, now=NOW)
+        self.assertNotIn("≥", score2.reason)
+        self.assertFalse(score2.evidence["forks_truncated"])
+
 class StoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

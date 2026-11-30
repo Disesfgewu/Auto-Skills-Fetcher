@@ -23,6 +23,7 @@ from .pack_manager import (
     save_yaml_config,
 )
 from . import paths
+from .ingest import ingest_repo_skills
 from .parser import compute_content_hash, parse_skill_md
 from .pinning import load_pinned_hashes, store_skill
 from .registry import SkillRegistry
@@ -960,82 +961,19 @@ def _cmd_discover(args: argparse.Namespace) -> int:
             ingested = 0
             blocked_count = 0
             for repo_info in repos:
-                repo = repo_info["repo"]
-                stars = repo_info["stars"]
-                vel = repo_info["velocity_per_day"]
-                age = repo_info["created_days_ago"]
-                growth_90d = reg.record_repo_snapshot(repo, stars, created_days_ago=age)
-                skill_paths = crawler.discover_skills_in_repo(
-                    repo,
-                    branch=repo_info["default_branch"],
-                    domain_keywords=dom_cfg.get("keywords", []),
+                info = ingest_repo_skills(
+                    reg,
+                    crawler,
+                    repo_info,
+                    domain=dom,
+                    sources_cfg=sources_cfg,
+                    db_path=args.db,
                     max_skills=args.max_skills_per_repo,
+                    domain_keywords=dom_cfg.get("keywords", []),
+                    pins=discover_pins,
                 )
-                if not skill_paths:
-                    continue
-                print(
-                    f"  Repo {repo} (stars={stars}, age={age}d, velocity={vel}/day, "
-                    f"est_90d_growth={growth_90d}) -> {len(skill_paths)} SKILL.md candidate(s)"
-                )
-                for spath in skill_paths:
-                    try:
-                        raw_md, sha, extra_files = crawler.fetch_skill_bundle(
-                            repo, spath, ref=repo_info["default_branch"], max_files=20
-                        )
-                    except (urllib.error.HTTPError, urllib.error.URLError):
-                        continue
-                    if not raw_md:
-                        continue
-                    has_scripts = any(p.startswith("scripts/") for p in extra_files)
-                    has_refs = any(
-                        p.startswith("references/") or p.lower().endswith("reference.md")
-                        for p in extra_files
-                    )
-                    sec = scan_skill_security(
-                        raw_md,
-                        extra_scripts=_extract_script_texts(extra_files),
-                        raw_assets=extra_files,
-                    )
-                    try:
-                        doc = parse_skill_md(raw_md, has_scripts=has_scripts, has_references=has_refs)
-                    except ValueError:
-                        continue
-
-                    sid = f"{repo}:{spath}"
-                    rec = SkillRecord(
-                        skill_id=sid,
-                        name=doc.name,
-                        description=doc.description,
-                        domain=dom,
-                        repo=repo,
-                        path=spath,
-                        url=f"{repo_info['url']}/blob/{repo_info['default_branch']}/{spath}",
-                        commit_sha=sha or "trending",
-                        content_hash=doc.content_hash,
-                        raw_content=raw_md,
-                        stars=stars,
-                        stars_90d_growth=growth_90d,
-                        days_since_update=int(repo_info["days_since_update"]),
-                        license_spdx=str(repo_info["license_spdx"]),
-                        has_scripts=has_scripts,
-                        has_references=has_refs,
-                        estimated_tokens=doc.estimated_tokens,
-                        security_passed=sec.passed,
-                        is_champion=False,
-                    )
-                    rec.score = evaluate_skill(rec, doc, config=sources_cfg)
-                    _store_pinned_aware(
-                        reg, args.db, rec, extra_files if sec.passed else None, discover_pins
-                    )
-                    if sec.passed:
-                        ingested += 1
-                        print(f"    [SAFE]    {doc.name} (score={rec.score.total}, assets={len(extra_files)})")
-                    else:
-                        blocked_count += 1
-                        rules = ", ".join(sorted({f.rule_id for f in sec.findings}))
-                        print(f"    [BLOCKED] {doc.name} — quarantined by security gate ({rules})")
-                        for f in sec.findings[:3]:
-                            print(f"              {f.severity.upper()} {f.rule_id}: {f.evidence}")
+                ingested += info["ingested"]
+                blocked_count += info["blocked"]
 
             print(
                 f"Domain '{dom}' discovery complete: {ingested} safe candidate(s) indexed, "
@@ -1579,6 +1517,181 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     )
 
 
+# --------------------------------------------------------------------------- trends
+
+TRENDS_LABELS = ("hot", "rising", "new", "suspicious")
+LAUNCH_AGENT_REL = Path("Library") / "LaunchAgents" / "com.skillpack.trends.plist"
+
+
+def _trends_db(args: argparse.Namespace) -> str:
+    """``--db`` given after ``trends <cmd>`` (the plist form) wins over the global one."""
+    return str(getattr(args, "trends_db", None) or args.db)
+
+
+def _score_json(score) -> dict:
+    return {
+        "repo": score.repo,
+        "hot": score.hot,
+        "rising": score.rising,
+        "labels": list(score.labels),
+        "reason": score.reason,
+        "estimated": score.estimated,
+        "scanned_at": score.scanned_at.isoformat() if score.scanned_at else None,
+        "evidence": score.evidence,
+    }
+
+
+def _print_scores(scores: list) -> None:
+    if not scores:
+        print("No trend scores yet. Run 'skillpack trends scan' first.")
+        return
+    for i, sc in enumerate(scores, 1):
+        labels = ",".join(sc.labels) or "-"
+        print(f"{i:>3}. {sc.repo}  [{labels}]  hot={sc.hot:.2f} rising={sc.rising:+.2f}")
+        print(f"     {sc.reason}")
+        print(f"     https://github.com/{sc.repo}")
+
+
+def _trend_scan_deps():
+    """Real HTTP + rate budget (patched in tests)."""
+    from .trends.budget import Budget
+    from .trends.sources import default_http_get, resolve_token
+
+    token = resolve_token() or None
+    http_get = default_http_get(token)
+    return http_get, Budget.from_github(http_get, token)
+
+
+def _cmd_trends_scan(args: argparse.Namespace) -> int:
+    from .trends import radar
+
+    db = _trends_db(args)
+    Path(db).expanduser().parent.mkdir(parents=True, exist_ok=True)
+    sources_cfg = load_yaml_config(args.sources_config)
+    http_get, budget = _trend_scan_deps()
+    log = (lambda msg: print(msg, file=sys.stderr)) if args.json else print
+    pins = load_pinned_hashes(paths.default_bundles_cfg())
+    results = radar.scan(
+        db, sources_cfg, http_get=http_get, budget=budget,
+        top_n=args.top_n, days=args.days, log=log, pins=pins,
+    )
+    if args.json:
+        print(json.dumps([_score_json(s) for s in results], ensure_ascii=False, indent=2))
+    else:
+        _print_scores(list(results))
+        print(f"Budget spent: {getattr(budget, 'spent', {})}")
+    return 0
+
+
+def _cmd_trends_top(args: argparse.Namespace) -> int:
+    from .trends.store import TrendStore
+
+    db = Path(_trends_db(args)).expanduser()
+    scores: list = []
+    if db.is_file():
+        store = TrendStore(db)
+        try:
+            scores = store.top(args.label, args.limit)
+        finally:
+            store.close()
+    if args.json:
+        print(json.dumps([_score_json(s) for s in scores], ensure_ascii=False, indent=2))
+    else:
+        _print_scores(scores)
+    return 0
+
+
+def _cmd_trends_schedule(args: argparse.Namespace) -> int:
+    import platform
+    import subprocess
+
+    from .trends import radar
+
+    db = str(Path(_trends_db(args)).expanduser().resolve())
+    python_exe = sys.executable or "python3"
+    if platform.system() != "Darwin":
+        log_path = Path(db).parent / "trends-scan.log"
+        print("# launchd is macOS-only; add this line with 'crontab -e' (daily 09:00):")
+        print(f"0 9 * * * {python_exe} -m auto_skills_fetcher.cli trends scan --db {db} >> {log_path} 2>&1")
+        return 0
+    plist = radar.schedule_plist(python_exe, db)
+    target = Path.home() / LAUNCH_AGENT_REL
+    if not args.yes:
+        print(plist)
+        print(f"# Dry run: nothing written. Re-run with --yes to write {target} and 'launchctl load' it.")
+        return 0
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        subprocess.run(["launchctl", "unload", str(target)], check=False, capture_output=True)
+    target.write_text(plist, encoding="utf-8")
+    print(f"Wrote {target}")
+    proc = subprocess.run(["launchctl", "load", str(target)], check=False, capture_output=True, text=True)
+    if proc.returncode != 0:
+        print(f"launchctl load failed: {(proc.stderr or proc.stdout).strip()}", file=sys.stderr)
+        return 1
+    print("Loaded with launchctl; the radar scan runs daily at 09:00.")
+    return 0
+
+
+def _cmd_trends_backtest(args: argparse.Namespace) -> int:
+    from .trends import radar
+
+    db = Path(_trends_db(args)).expanduser()
+    if db.is_file():
+        result = radar.backtest(db, days=args.days)
+    else:
+        result = {"status": "insufficient", "need_days": int(args.days), "have_days": 0.0, "required_days": int(args.days)}
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if result.get("status") != "ok":
+        print(
+            f"Not enough snapshot history for a {result.get('required_days', args.days)}-day backtest "
+            f"(have {result.get('have_days', 0)} days; need about {result.get('need_days')} more)."
+        )
+        return 0
+    print(
+        f"Backtest {result['as_of']} -> {result['until']} ({result['days']} days, "
+        f"{result['repos_evaluated']} repos): precision@{result['k']} = {result['precision_at_20']:.2f} "
+        f"({result['hits']} hits)"
+    )
+    return 0
+
+
+def _add_trends_parser(sub) -> None:
+    p_tr = sub.add_parser("trends", help="Trend radar: find hot / rising Agent Skill repos.")
+    tr_sub = p_tr.add_subparsers(dest="trends_command", required=True)
+
+    def db_opt(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--db", dest="trends_db", default=None, help="Registry DB (overrides the global --db).")
+
+    p_scan = tr_sub.add_parser("scan", help="Run one radar scan (uses GitHub API budget).")
+    p_scan.add_argument("--top-n", type=int, default=40, help="Number of SKILL.md repos to score.")
+    p_scan.add_argument("--days", type=int, default=30, help="Candidate window in days.")
+    p_scan.add_argument("--json", action="store_true", help="Output JSON.")
+    db_opt(p_scan)
+    p_scan.set_defaults(func=_cmd_trends_scan)
+
+    p_top = tr_sub.add_parser("top", help="Show the latest stored trend scores.")
+    p_top.add_argument("--label", choices=TRENDS_LABELS, default=None, help="Filter by label.")
+    p_top.add_argument("--limit", type=int, default=20)
+    p_top.add_argument("--json", action="store_true", help="Output JSON.")
+    db_opt(p_top)
+    p_top.set_defaults(func=_cmd_trends_top)
+
+    p_sched = tr_sub.add_parser("schedule", help="Print (or install with --yes) a daily launchd job.")
+    p_sched.add_argument("--daily", action="store_true", required=True, help="Run once a day at 09:00.")
+    p_sched.add_argument("--yes", action="store_true", help="Write ~/Library/LaunchAgents plist and launchctl load it.")
+    db_opt(p_sched)
+    p_sched.set_defaults(func=_cmd_trends_schedule)
+
+    p_bt = tr_sub.add_parser("backtest", help="precision@20 of past rising ranks vs actual star gains.")
+    p_bt.add_argument("--days", type=int, default=14)
+    p_bt.add_argument("--json", action="store_true", help="Output JSON.")
+    db_opt(p_bt)
+    p_bt.set_defaults(func=_cmd_trends_backtest)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="skillpack",
@@ -1854,6 +1967,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--host", default="127.0.0.1", help="Interface to bind (default: 127.0.0.1 only).")
     p_ui.add_argument("--no-open", action="store_true", help="Do not open a browser automatically.")
     p_ui.set_defaults(func=_cmd_ui)
+
+    _add_trends_parser(sub)
+
+    from .verify.cli_verify import register as _reg_verify
+
+    _reg_verify(sub)
 
     return parser
 

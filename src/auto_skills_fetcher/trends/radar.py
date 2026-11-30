@@ -215,6 +215,7 @@ def build_signals(
         hn_points=cand.hn_points,
         lists_count=lists_count,
         newly_listed=cand.newly_listed,
+        forks_truncated=bool(raw.get("forks_truncated")),
     )
 
 

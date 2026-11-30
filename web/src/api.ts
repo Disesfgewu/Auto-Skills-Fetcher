@@ -186,6 +186,35 @@ export interface UpdatePlanBody {
   new_hash?: string | null;
 }
 
+export type TrendLabel = 'hot' | 'rising' | 'new' | 'suspicious';
+
+/** Evidence behind a trend score (spec §8.3). Open-ended: the radar adds keys over time. */
+export interface TrendEvidence {
+  url?: string;
+  forks_url?: string;
+  hn_url?: string | null;
+  sources?: string[];
+  skill_paths?: string[];
+  domain?: string | null;
+  forks_truncated?: boolean;
+  stars?: number | null;
+  stars_d7?: number | null;
+  lists?: string[];
+  suspicious?: string | null;
+  [key: string]: unknown;
+}
+
+export interface TrendScore {
+  repo: string;
+  hot: number;
+  rising: number;
+  labels: (TrendLabel | string)[];
+  reason: string;
+  evidence: TrendEvidence;
+  estimated: boolean;
+  scanned_at: string;
+}
+
 // ---------- Errors / events ----------
 
 export class ApiError extends Error {
@@ -317,6 +346,10 @@ export const api = {
   log: (project: string, path: string) => req<unknown>('GET', `/api/logs${qs({ project, path })}`),
   recheck: (project: string, feature: string, sample: boolean) =>
     req<unknown>('POST', `/api/receipts/${enc(project)}/${enc(feature)}/recheck`, { sample }),
+
+  // Trends radar (read + scan job only; adding to a bundle goes through the bundle plan/apply flow)
+  trends: (label?: TrendLabel | '', limit = 50) => req<TrendScore[]>('GET', `/api/trends${qs({ label, limit })}`),
+  trendsScan: (topN = 40) => req<JobStarted>('POST', '/api/trends/scan', { top_n: topN }),
 
   // Updates
   updates: () => req<UpdateItem[]>('GET', '/api/updates'),

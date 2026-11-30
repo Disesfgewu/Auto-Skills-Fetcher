@@ -368,7 +368,7 @@ class RepoSignalTests(unittest.TestCase):
         self.assertEqual(raw["open_issues"], 3)
         self.assertEqual(raw["created_at"], datetime(2026, 10, 1, tzinfo=timezone.utc))
 
-    def test_fork_pagination_capped_at_5_pages(self):
+    def test_fork_pagination_capped_at_10_pages(self):
         def handler(url):
             path = urllib.parse.urlsplit(url).path
             if path == "/repos/o/r":
@@ -379,8 +379,25 @@ class RepoSignalTests(unittest.TestCase):
 
         http = FakeHttp(handler)
         raw = fetch_repo_signals_raw(http, Budget(dict(UNLIMITED)), "o/r", now=NOW)
-        self.assertEqual(sum(1 for u in http.calls if "/forks" in u), 5)
+        # Viral new repos (e.g. 606 forks in a week) need more than 5 pages.
+        self.assertEqual(sum(1 for u in http.calls if "/forks" in u), 10)
+        self.assertEqual(len(raw["fork_created_ats"]), 1000)
         self.assertTrue(raw["forks_truncated"])
+
+    def test_606_forks_counted_fully(self):
+        def handler(url):
+            path = urllib.parse.urlsplit(url).path
+            if path == "/repos/o/r":
+                return _json({"full_name": "o/r", "stargazers_count": 3000, "forks_count": 606})
+            if path == "/repos/o/r/forks":
+                page = int(_query(url).get("page", "1"))
+                n = max(0, min(100, 606 - (page - 1) * 100))
+                return _json([{"created_at": _iso(NOW - timedelta(hours=1))}] * n)
+            return 202, {}, b""
+
+        raw = fetch_repo_signals_raw(FakeHttp(handler), Budget(dict(UNLIMITED)), "o/r", now=NOW)
+        self.assertEqual(len(raw["fork_created_ats"]), 606)
+        self.assertFalse(raw["forks_truncated"])
 
     def test_skill_paths_last_commit(self):
         def handler(url):

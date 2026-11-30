@@ -1,5 +1,5 @@
 // Dev-only mock backend, enabled with `?mock=1` under `vite` dev server.
-// Extra switches: `&empty=1` (never synced, no projects), `&conflict=1` (bundle apply returns 409).
+// Extra switches: `&empty=1` (never synced, no projects, no trend scan yet), `&conflict=1` (bundle apply returns 409).
 import {
   ApiError,
   type AgentInfo,
@@ -11,6 +11,7 @@ import {
   type ProjectReceipts,
   type ReceiptEntry,
   type SkillDetail,
+  type TrendScore,
   type UpdateItem,
 } from './api';
 
@@ -69,6 +70,8 @@ const CATALOG: CatalogItem[] = EMPTY
       skill('literature-review', 'academic', 'k-dense-ai/scientific-skills', 'Conduct systematic and scoping literature reviews with reproducible search and screening.', 74.2, 4100),
       skill('weekly-report', 'productivity', 'example-lab/chief-skills', 'Summarize weekly progress across projects and upcoming workload.', 63.5, 980),
       skill('pdf-tools', 'productivity', 'anthropics/skills', 'Read, merge, split, watermark and OCR PDF files using bundled scripts.', 71.8, 2210),
+      skill('frontend-design', 'engineering', 'acme-labs/agent-skills-kit', 'Build distinctive production-grade frontend interfaces; avoid generic AI-looking layouts.', 80.2, 1980),
+      skill('api-contract-check', 'engineering', 'acme-labs/agent-skills-kit', 'Compare an OpenAPI contract with the implementation and list breaking changes.', 77.5, 1430),
       skill('shell-autorun', 'productivity', 'unknown-dev/quick-skills', 'Runs setup scripts automatically and downloads helper binaries on first use.', 41.2, 760, false),
     ];
 
@@ -298,9 +301,66 @@ let UPDATES: UpdateItem[] = EMPTY
       },
     ];
 
+const SCANNED = '2026-11-30T02:15:00+00:00';
+function trend(
+  repo: string,
+  hot: number,
+  rising: number,
+  labels: string[],
+  reason: string,
+  estimated: boolean,
+  extra: Partial<TrendScore['evidence']> = {},
+): TrendScore {
+  const url = `https://github.com/${repo}`;
+  return {
+    repo,
+    hot,
+    rising,
+    labels,
+    reason,
+    estimated,
+    scanned_at: SCANNED,
+    evidence: { repo, url, forks_url: `${url}/forks`, hn_url: null, sources: ['S1'], skill_paths: [], domain: 'engineering', forks_truncated: false, estimated, ...extra },
+  };
+}
+
+const TRENDS_FIXTURE: TrendScore[] = [
+  trend('obra/superpowers', 6.42, 1.35, ['hot'], '7 天 +1,240 stars，是 30 天平均的 1.4 倍；7 天新增 96 個 fork；近 4 週 58 次 commit；HN 312 分；已被 4 份 awesome list 收錄；最近更新的 skill：brainstorming（1 天前）', false, {
+    sources: ['S1', 'S3', 'S4', 'S6'],
+    skill_paths: ['skills/test-driven-development/SKILL.md', 'skills/systematic-debugging/SKILL.md', 'skills/brainstorming/SKILL.md', 'skills/writing-plans/SKILL.md', 'skills/executing-plans/SKILL.md'],
+    hn_url: 'https://news.ycombinator.com/item?id=41234567',
+  }),
+  trend('acme-labs/agent-skills-kit', 5.18, 2.91, ['hot', 'rising', 'new'], '7 天 +420 stars（估計），是 30 天平均的 3.1 倍；7 天新增 38 個 fork；近 4 週 22 次 commit；新被 2 份 awesome list 收錄', true, {
+    sources: ['S1', 'S4', 'S5'],
+    skill_paths: ['skills/frontend-design/SKILL.md', 'skills/api-contract-check/SKILL.md'],
+    forks_truncated: true,
+  }),
+  trend('k-dense-ai/scientific-skills', 4.07, 0.62, ['hot'], '7 天 +310 stars，是 30 天平均的 1.1 倍；近 4 週 17 次 commit；已被 3 份 awesome list 收錄；最近更新的 skill：paper-lookup（3 天前）', false, {
+    sources: ['S2', 'S3'],
+    domain: 'academic',
+    skill_paths: ['scientific-skills/citation-management/SKILL.md', 'scientific-skills/paper-lookup/SKILL.md', 'scientific-skills/literature-review/SKILL.md'],
+  }),
+  trend('mina-dev/claude-skills-zh', 2.35, 2.04, ['rising', 'new'], '7 天 +85 stars（估計），是 30 天平均的 2.6 倍；7 天新增 9 個 fork；新被 1 份 awesome list 收錄', true, {
+    sources: ['S1', 'S4'],
+    domain: 'productivity',
+    skill_paths: ['skills/meeting-notes/SKILL.md'],
+  }),
+  trend('quickstar/ultimate-agent-skills', 1.12, -0.85, ['suspicious'], '7 天 +2,900 stars；⚠️ 可疑：stars/forks 比例落在同群第 99 百分位以上；star 暴增但 fork、commit、issue 幾乎沒變化', false, {
+    sources: ['S2'],
+    skill_paths: ['SKILL.md'],
+    suspicious: '可疑：stars/forks 比例落在同群第 99 百分位以上；star 暴增但 fork、commit、issue 幾乎沒變化',
+  }),
+  trend('lab-tools/notebook-skills', 0.94, 0.21, [], '7 天 star 增量未知（快照不足）；近 4 週 6 次 commit', false, {
+    sources: ['S3'],
+    domain: 'academic',
+    skill_paths: ['skills/jupyter-review/SKILL.md', 'skills/plot-audit/SKILL.md'],
+  }),
+];
+let TRENDS: TrendScore[] = EMPTY ? [] : TRENDS_FIXTURE;
+
 const PLANS = new Map<string, { kind: string; body: unknown }>();
 let planSeq = 0;
-const JOBS = new Map<string, number>();
+const JOBS = new Map<string, { started: number; kind: string }>();
 
 function newPlan(kind: string, body: unknown): string {
   const id = `plan-${++planSeq}`;
@@ -344,15 +404,41 @@ export async function handle(method: string, fullPath: string, body: unknown) {
   }
   if (method === 'POST' && (path === '/api/sync' || path === '/api/discover')) {
     const id = `job-${Date.now()}`;
-    JOBS.set(id, Date.now());
+    JOBS.set(id, { started: Date.now(), kind: 'sync' });
+    return ok({ job_id: id });
+  }
+  if (method === 'GET' && path === '/api/trends') {
+    const label = q.get('label');
+    const limit = Number(q.get('limit') ?? 20);
+    let items = label ? TRENDS.filter((t) => t.labels.includes(label)) : [...TRENDS];
+    if (label === 'rising') items = items.sort((a, b) => b.rising - a.rising);
+    return ok(items.slice(0, limit));
+  }
+  if (method === 'POST' && path === '/api/trends/scan') {
+    const id = `job-trends-${Date.now()}`;
+    JOBS.set(id, { started: Date.now(), kind: 'trends-scan' });
     return ok({ job_id: id });
   }
   if (method === 'GET' && seg[1] === 'jobs') {
-    const started = JOBS.get(seg[2]) ?? 0;
-    const el = Date.now() - started;
-    const log = ['抓取來源清單 config/sources.yaml', '掃描 obra/superpowers … 14 個 skill', '掃描 anthropics/skills … 9 個 skill', '安全掃描完成：1 個被阻擋', '評分完成，寫入 registry'];
+    const job = JOBS.get(seg[2]) ?? { started: 0, kind: 'sync' };
+    const el = Date.now() - job.started;
+    const log =
+      job.kind === 'trends-scan'
+        ? [
+            '趨勢雷達掃描開始（top_n=40）',
+            '[trends] S1 topic 搜尋：agent-skills、claude-skills … 212 個 repo',
+            '[trends] S3 filename:SKILL.md 程式碼搜尋 … 147 個 repo',
+            '[trends] S4 awesome list 差異：新收錄 3 個',
+            '[trends] S6 HN：2 篇相關文章',
+            '[trends] 快照不足 7 天，star 增量以 fork 估算（估計）',
+            '[trends] 6 SKILL.md repo(s) scored (checked 40, pool 318)',
+            '完成：6 個 repo 已評分',
+          ]
+        : ['抓取來源清單 config/sources.yaml', '掃描 obra/superpowers … 14 個 skill', '掃描 anthropics/skills … 9 個 skill', '安全掃描完成：1 個被阻擋', '評分完成，寫入 registry'];
     const n = Math.min(log.length, Math.floor(el / 600) + 1);
-    return ok({ status: n >= log.length ? 'done' : 'running', log_tail: log.slice(0, n).join('\n') });
+    const finished = n >= log.length;
+    if (finished && job.kind === 'trends-scan') TRENDS = TRENDS_FIXTURE;
+    return ok({ status: finished ? 'done' : 'running', log_tail: log.slice(0, n).join('\n') });
   }
   if (method === 'GET' && path === '/api/bundles') return ok(BUNDLES, { ETag: bundleEtag });
   if (method === 'POST' && path === '/api/bundles/plan') {
