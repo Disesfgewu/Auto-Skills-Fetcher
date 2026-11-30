@@ -1325,205 +1325,12 @@ def _cmd_expand(args: argparse.Namespace) -> int:
         reg.close()
 
 
-def _cmd_dashboard(args: argparse.Namespace) -> int:
-    import importlib.util
-
-    from .assistant_hubs import default_hub_dirname
-
-    packs_cfg_path = Path(args.packs_config).resolve()
-    repo_root = packs_cfg_path.parents[1] if packs_cfg_path.exists() else Path.cwd()
-    script_path = repo_root / "skills" / "project-command-center" / "scripts" / "serve_dashboard.py"
-    if not script_path.is_file():
-        print(f"Dashboard script not found at {script_path}", file=sys.stderr)
-        return 1
-
-    spec = importlib.util.spec_from_file_location("serve_dashboard", script_path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    hub_path = args.hub or str(Path(args.project_root) / default_hub_dirname(args.pack))
-    argv = [
-        "--pack", args.pack,
-        "--hub", hub_path,
-        "--project-root", args.project_root,
-        "--agent", args.agent,
-        "--host", args.host,
-        "--port", str(args.port),
-    ]
-    if args.model:
-        argv.extend(["--model", args.model])
-    if args.effort:
-        argv.extend(["--effort", args.effort])
-    if args.codex_model:
-        argv.extend(["--codex-model", args.codex_model])
-    if args.open:
-        argv.append("--open")
-    if args.init_sample:
-        argv.append("--init-sample")
-    return int(mod.main(argv))
+MOVED_TO_EXTRAS_MESSAGE = "已移到 extras/domain-dashboards，請見該資料夾 README"
 
 
-def _cmd_launch(args: argparse.Namespace) -> int:
-    """One-command interactive assistant launcher: keeps skills & hub strictly machine-local (zero repo pollution)."""
-    import importlib.util
-    import shutil
-    import subprocess
-    import threading
-    import webbrowser
-
-    from .assistant_hubs import default_local_hub_path, init_hub_for_pack
-
-    project_root = Path(args.project_root).expanduser().resolve()
-    project_root.mkdir(parents=True, exist_ok=True)
-    hub_dir = (
-        Path(args.hub).expanduser().resolve()
-        if args.hub
-        else default_local_hub_path(project_root, args.pack)
-    )
-
-    # 1. Assemble requested skill pack into machine-local GLOBAL skill dirs (~/.gemini/config/skills,
-    #    ~/.claude/skills, ~/.codex/skills) so skills NEVER pollute the target project repository!
-    asm_ns = argparse.Namespace(
-        db=args.db,
-        packs_config=args.packs_config,
-        sources_config=args.sources_config,
-        pack=args.pack,
-        target=None,
-        agent="all",
-        scope=args.scope,
-        project_root=str(project_root),
-        fetch=bool(args.fetch),
-        prune=True,
-    )
-    rc = _cmd_assemble(asm_ns)
-    if rc != 0:
-        return rc
-
-    # 2. Load dashboard/assistant module & initialize pack-specific hub locally under ~/.skillpack/workspaces/
-    packs_cfg_path = Path(args.packs_config).resolve()
-    repo_root = packs_cfg_path.parents[1] if packs_cfg_path.exists() else Path.cwd()
-    script_path = repo_root / "skills" / "project-command-center" / "scripts" / "serve_dashboard.py"
-    spec = importlib.util.spec_from_file_location("serve_dashboard", script_path)
-    assert spec and spec.loader
-    dash_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(dash_mod)
-
-    if args.init_sample:
-        init_hub_for_pack(args.pack, hub_dir, pm_initializer=dash_mod.init_sample_hub)
-    elif args.pack == "project-mgmt":
-        if not hub_dir.exists():
-            dash_mod.init_project_hub(hub_dir, project_root)
-        else:
-            # Automatically replace any stale Alice/Bob/Carol demo team.yaml with real Owner + Collaborators
-            from .github_pm import bootstrap_team_from_project, is_demo_team
-            import yaml as _yaml
-
-            team_file = hub_dir / "team.yaml"
-            existing_team = _yaml.safe_load(team_file.read_text(encoding="utf-8")) if team_file.is_file() else {}
-            if not isinstance(existing_team, dict) or is_demo_team(existing_team):
-                bootstrap_team_from_project(hub_dir, project_root, replace_demo=True)
-    elif args.pack == "academic-research":
-        from .academic_ops import init_academic_project_hub
-
-        if not hub_dir.exists():
-            init_academic_project_hub(hub_dir, project_root)
-    elif args.pack == "exec-secretary-deck":
-        from .assistant_hubs import init_secretary_project_hub
-
-        if not hub_dir.exists():
-            init_secretary_project_hub(hub_dir, project_root)
-    elif not hub_dir.exists():
-        init_hub_for_pack(args.pack, hub_dir, pm_initializer=dash_mod.init_sample_hub)
-
-    # 3a. Terminal interactive mode: start pack-specific visual board in background + launch interactive CLI
-    if args.terminal:
-        binary = shutil.which(args.agent)
-        if not binary:
-            print(f"Error: '{args.agent}' CLI not found in PATH.", file=sys.stderr)
-            return 1
-        srv = dash_mod.create_server(
-            hub_dir,
-            host=args.host,
-            port=args.port,
-            pack_name=args.pack,
-            project_root=project_root,
-            default_agent=args.agent,
-            default_model=args.model,
-            default_effort=args.effort,
-            default_exec_mode=args.exec_mode,
-            codex_model=args.codex_model,
-        )
-        actual_port = srv.server_address[1]
-        url = f"http://{args.host}:{actual_port}"
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        print(f"Visual Board [{args.pack}] running at {url} — launching interactive '{args.agent}' session...")
-        if not args.no_open:
-            webbrowser.open(url)
-        try:
-            cmd = [binary, "--add-dir", str(hub_dir)]
-            chosen_model = args.model or (args.codex_model if args.agent == "codex" else None)
-            if chosen_model:
-                cmd.extend(["-m" if args.agent == "codex" else "--model", chosen_model])
-            if args.effort:
-                if args.agent == "codex":
-                    cmd.extend(["-c", f'model_reasoning_effort="{args.effort}"'])
-                else:
-                    cmd.extend(["--effort", args.effort])
-            return int(subprocess.call(cmd, cwd=str(project_root)))
-        finally:
-            srv.shutdown()
-            srv.server_close()
-
-    # 3b. Default: Launch Split-Screen Interactive Assistant Web UI (pack is deterministic; agent/model/effort switchable live)
-    srv = dash_mod.create_server(
-        hub_dir,
-        host=args.host,
-        port=args.port,
-        pack_name=args.pack,
-        project_root=project_root,
-        default_agent=args.agent,
-        default_model=args.model,
-        default_effort=args.effort,
-        default_exec_mode=args.exec_mode,
-        codex_model=args.codex_model,
-    )
-    actual_port = srv.server_address[1]
-    url = f"http://{args.host}:{actual_port}"
-    print(f"Interactive Assistant [pack={args.pack} (locked, scope={args.scope})] running at {url}")
-    print(f"  Target project (untouched): {project_root}")
-    print(f"  Machine-local hub state:    {hub_dir}")
-    print("  Tip: Switch Agent (agy / claude / codex), Model, and Reasoning Effort live in the browser!")
-    print("Press Ctrl+C to stop.")
-    should_open = (not args.no_open) if hasattr(args, "no_open") else bool(args.open)
-    if should_open:
-        webbrowser.open(url)
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        print("\nAssistant stopped.")
-    finally:
-        srv.server_close()
-    return 0
-
-
-def _cmd_github_sync(args: argparse.Namespace) -> int:
-    from .assistant_hubs import default_local_hub_path
-    from .github_pm import sync_github_readonly
-
-    project_root = Path(args.project_root).expanduser().resolve()
-    hub_dir = (
-        Path(args.hub).expanduser().resolve()
-        if args.hub
-        else default_local_hub_path(project_root, "project-mgmt")
-    )
-    snap = sync_github_readonly(hub_dir, repo=args.repo, project_root=project_root)
-    print(f"[READ-ONLY] Synced GitHub repo '{snap['repo']}' -> {hub_dir / 'github_snapshot.yaml'}")
-    print(
-        f"  Milestones: {len(snap['milestones'])}, Issues: {len(snap['issues'])}, "
-        f"PRs: {len(snap['pull_requests'])}, CI runs: {len(snap['ci_runs'])}"
-    )
-    print("  Policy: STRICT NO PUSH UNTIL APPROVAL (no remote writes performed).")
-    return 0
+def _cmd_moved_to_extras(args: argparse.Namespace) -> int:
+    print(MOVED_TO_EXTRAS_MESSAGE, file=sys.stderr)
+    return 2
 
 
 def _mcp_bundles_or_error(args: argparse.Namespace) -> dict | None:
@@ -1906,90 +1713,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--json", action="store_true", help="Output JSON.")
     p_exp.set_defaults(func=_cmd_expand)
 
-    p_dash = sub.add_parser(
-        "dashboard",
-        help="Launch the interactive Assistant (agy/claude/codex) + live visual board for any pack.",
-    )
-    p_dash.add_argument(
-        "--pack",
-        choices=["project-mgmt", "academic-research", "exec-secretary-deck"],
-        default="project-mgmt",
-        help="Assistant pack mode (default: project-mgmt).",
-    )
-    p_dash.add_argument("--hub", help="Path to hub directory (defaults to project-hub / research-hub / secretary-hub).")
-    p_dash.add_argument("--project-root", default=".", help="Workspace root where agy/claude/codex runs.")
-    p_dash.add_argument(
-        "--agent",
-        choices=["agy", "claude", "codex"],
-        default="agy",
-        help="Default AI engine powering the interactive assistant (default: agy).",
-    )
-    p_dash.add_argument("--model", help="Default model ID/alias for agy, claude, or codex.")
-    p_dash.add_argument("--effort", help="Default reasoning effort (low|medium|high|xhigh|max|ultra).")
-    p_dash.add_argument("--codex-model", help="Optional model override for codex exec.")
-    p_dash.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
-    p_dash.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
-    p_dash.add_argument("--open", action="store_true", help="Open browser automatically on startup.")
-    p_dash.add_argument(
-        "--init-sample",
-        action="store_true",
-        help="Initialize starter project-hub/ files if missing.",
-    )
-    p_dash.set_defaults(func=_cmd_dashboard)
-
-    p_launch = sub.add_parser(
-        "launch",
-        help="Assemble a skill pack and launch an interactive assistant powered by agy, claude, or codex.",
-    )
-    p_launch.add_argument("--pack", default="project-mgmt", help="Pack to assemble (default: project-mgmt).")
-    p_launch.add_argument(
-        "--agent",
-        choices=["agy", "claude", "codex"],
-        default="agy",
-        help="AI CLI engine to launch (agy, claude, or codex).",
-    )
-    p_launch.add_argument("--project-root", default=".", help="Target project workspace directory.")
-    p_launch.add_argument(
-        "--scope",
-        choices=["global", "project"],
-        default="global",
-        help="Where to install skills (default: global machine-local dirs, never polluting target project).",
-    )
-    p_launch.add_argument(
-        "--hub",
-        help="Optional custom hub path (default: machine-local ~/.skillpack/workspaces/<project>/<hub>).",
-    )
-    p_launch.add_argument("--model", help="Default model ID/alias for agy, claude, or codex.")
-    p_launch.add_argument("--effort", help="Default reasoning effort (low|medium|high|xhigh|max|ultra).")
-    p_launch.add_argument(
-        "--exec-mode",
-        choices=["safe", "local-exec", "yolo"],
-        default="safe",
-        help="Default execution permission mode (safe | local-exec | yolo); also switchable live in web UI.",
-    )
-    p_launch.add_argument("--codex-model", help="Optional model override for codex.")
-    p_launch.add_argument("--host", default="127.0.0.1")
-    p_launch.add_argument("--port", type=int, default=8765)
-    p_launch.add_argument("--open", action="store_true", help="Open browser automatically (enabled by default).")
-    p_launch.add_argument("--no-open", action="store_true", help="Do not auto-open browser on startup.")
-    p_launch.add_argument(
-        "--terminal",
-        action="store_true",
-        help="Open interactive agy/claude/codex directly in terminal while running visual board in background.",
-    )
-    p_launch.add_argument("--fetch", action="store_true", help="Fetch upstream skills if not yet synced.")
-    p_launch.add_argument("--prune", action="store_true", help="Remove previously managed skills when switching pack.")
-    p_launch.add_argument("--init-sample", action="store_true", help="Initialize starter project-hub/ if missing.")
-    p_launch.set_defaults(func=_cmd_launch)
-
-    p_gh = sub.add_parser(
-        "github-sync",
-        help="Read-only sync of GitHub Issues, PRs, Milestones, and CI status into project-hub/ (never pushes).",
-    )
-    p_gh.add_argument("--repo", help="GitHub repo 'owner/name' (auto-detected from git origin if omitted).")
-    p_gh.add_argument("--project-root", default=".", help="Project workspace root.")
-    p_gh.add_argument("--hub", help="Path to project-hub directory (default: <project-root>/project-hub).")
-    p_gh.set_defaults(func=_cmd_github_sync)
+    # Legacy domain dashboards moved to extras/domain-dashboards (Task P3-2).
+    for moved in ("dashboard", "launch", "github-sync"):
+        p_moved = sub.add_parser(moved, help=f"(moved) {MOVED_TO_EXTRAS_MESSAGE}", add_help=False)
+        p_moved.add_argument("legacy_args", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
+        p_moved.set_defaults(func=_cmd_moved_to_extras)
 
     p_rec = sub.add_parser("recommend", help="Run Champion-Challenger replacement scoring.")
     p_rec.add_argument("--domain", default="all", help="Domain name or 'all'.")
@@ -2132,7 +1860,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args, unknown = parser.parse_known_args(argv)
+    if getattr(args, "func", None) is _cmd_moved_to_extras:
+        return _cmd_moved_to_extras(args)
+    if unknown:
+        parser.error(f"unrecognized arguments: {' '.join(unknown)}")
     return int(args.func(args))
 
 

@@ -27,31 +27,32 @@ except ImportError:
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_ROOT = SCRIPT_DIR.parent
 DASHBOARD_HTML = SKILL_ROOT / "assets" / "dashboard.html"
+# Layout: <repo>/extras/domain-dashboards/skills/project-command-center/scripts/serve_dashboard.py
+EXTRAS_ROOT = SKILL_ROOT.parent.parent
+REPO_ROOT = EXTRAS_ROOT.parent.parent
+
+
+def _ensure_extras_on_path() -> None:
+    """Make `auto_skills_fetcher_extras` importable when run without PYTHONPATH."""
+    extras_src = EXTRAS_ROOT / "src"
+    if extras_src.is_dir() and str(extras_src) not in sys.path:
+        sys.path.insert(0, str(extras_src))
 
 
 def _load_hubs_module():
+    _ensure_extras_on_path()
     try:
-        from auto_skills_fetcher import assistant_hubs
+        from auto_skills_fetcher_extras import assistant_hubs
 
         return assistant_hubs
     except ImportError:
-        # Fallback when invoked directly from repo without PYTHONPATH
-        repo_src = SKILL_ROOT.parent.parent / "src"
-        if repo_src.is_dir() and str(repo_src) not in sys.path:
-            sys.path.insert(0, str(repo_src))
-            try:
-                from auto_skills_fetcher import assistant_hubs
-
-                return assistant_hubs
-            except ImportError:
-                return None
         return None
 
 
 def _load_github_pm_module():
-    _load_hubs_module()
+    _ensure_extras_on_path()
     try:
-        from auto_skills_fetcher import github_pm
+        from auto_skills_fetcher_extras import github_pm
 
         return github_pm
     except ImportError:
@@ -59,17 +60,25 @@ def _load_github_pm_module():
 
 
 def _load_academic_ops_module():
-    _load_hubs_module()
+    _ensure_extras_on_path()
     try:
-        from auto_skills_fetcher import academic_ops
+        from auto_skills_fetcher_extras import academic_ops
 
         return academic_ops
     except ImportError:
         return None
 
 
+def _audit_script_path() -> Path:
+    # audit_project_hub.py stays with the project-command-center skill in the main repo.
+    local = SCRIPT_DIR / "audit_project_hub.py"
+    if local.is_file():
+        return local
+    return REPO_ROOT / "skills" / "project-command-center" / "scripts" / "audit_project_hub.py"
+
+
 def _load_audit_module():
-    spec = importlib.util.spec_from_file_location("audit_project_hub", SCRIPT_DIR / "audit_project_hub.py")
+    spec = importlib.util.spec_from_file_location("audit_project_hub", _audit_script_path())
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
