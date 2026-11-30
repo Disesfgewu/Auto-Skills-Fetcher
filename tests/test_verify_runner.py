@@ -125,6 +125,17 @@ class SnapshotTest(_RepoCase):
         self.assertFalse([f for f in files if f.startswith(".verify/logs/")])
         self.assertNotIn(".verify/junit.xml", files)
 
+    def test_snapshot_works_when_verify_runtime_dirs_are_gitignored(self) -> None:
+        (self.root / ".verify" / "logs").mkdir(parents=True)
+        (self.root / ".verify" / "logs" / "x.log").write_text("log\n")
+        (self.root / ".verify" / ".gitignore").write_text("logs/\nworktrees/\njunit.xml\n")
+        (self.root / ".verify" / "receipts").mkdir()
+        (self.root / ".verify" / "receipts" / "f.jsonl").write_text("{}\n")
+        sha = snapshot_commit(self.root)
+        files = _git(self.root, "ls-tree", "-r", "--name-only", sha).split()
+        self.assertFalse([f for f in files if f.startswith(".verify/logs/")])
+        self.assertIn(".verify/receipts/f.jsonl", files)
+
     def test_clean_worktree_removed_even_on_exception(self) -> None:
         sha = snapshot_commit(self.root)
         seen: list[Path] = []

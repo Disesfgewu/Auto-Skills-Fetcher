@@ -71,8 +71,10 @@ def snapshot_commit(root: Path) -> str:
             _git(root, "read-tree", "HEAD", env=env)
         else:
             _git(root, "read-tree", "--empty", env=env)
-        excludes = [f":(exclude){p}" for p in _EXCLUDES]
-        _git(root, "add", "-A", "--", ".", *excludes, env=env)
+        # Exclude pathspecs that are themselves gitignored make `git add` fail,
+        # so add everything first and then drop runtime paths from the temp index.
+        _git(root, "add", "-A", "--", ".", env=env)
+        _git(root, "rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", *_EXCLUDES, env=env)
         tree = _git(root, "write-tree", env=env).strip()
         parent = ["-p", "HEAD"] if has_head else []
         return _git(
