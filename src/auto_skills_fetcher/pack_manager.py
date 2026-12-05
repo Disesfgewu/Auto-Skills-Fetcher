@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -14,6 +15,7 @@ from typing import Any
 
 import yaml
 
+from .config_schema import load_yaml_file, safe_skill_dirname, type_name, validate_packs_config
 from .matcher import cosine_similarity
 from .parser import compute_content_hash
 from .security import scan_skill_security
@@ -65,6 +67,8 @@ def resolve_agent_targets(
 def bundle_cache_dir(db_path: str | Path, skill_id: str) -> Path:
     """Return local cache directory storing bundled scripts/references for a skill."""
     safe = re.sub(r"[^A-Za-z0-9._-]+", "__", skill_id).strip("_")
+    if not safe.strip("."):  # "", ".", ".." would be the bundles dir itself or its parent
+        safe = "_" + hashlib.sha256(skill_id.encode("utf-8")).hexdigest()[:16]
     return Path(db_path).parent / "bundles" / safe
 
 
@@ -107,9 +111,15 @@ class DiffReport:
 
 
 def load_yaml_config(path: str | Path) -> dict[str, Any]:
-    with Path(path).open("r", encoding="utf-8") as fh:
-        data = yaml.safe_load(fh)
-    return data if isinstance(data, dict) else {}
+    """Top-level YAML mapping of a config file. An empty document (or null) is an empty mapping;
+    any other non-mapping raises ValueError instead of silently becoming ``{}`` (a later save
+    would then overwrite the user's file)."""
+    data = load_yaml_file(path)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected a mapping at the top level (got {type_name(data)})")
+    return data
 
 
 def save_yaml_config(path: str | Path, data: dict[str, Any]) -> None:
@@ -142,6 +152,12 @@ class ExpansionProposal:
     rationale: str = ""
 
 
+def _config_skill_id(item: dict[str, Any]) -> str | None:
+    """``repo:path`` of a packs.yaml skill entry, or None when either optional field is missing."""
+    repo, path = item.get("repo"), item.get("path")
+    return f"{repo}:{path}" if repo and path else None
+
+
 def plan_pack_expansion(
     packs_cfg: dict[str, Any],
     sources_cfg: dict[str, Any],
@@ -155,9 +171,9 @@ def plan_pack_expansion(
     collision_threshold: float = 0.72,
 ) -> list[ExpansionProposal]:
     """Plan safe, non-colliding auto-expansion proposals for any configured pack."""
+    # Before any early return or float()/int() on its numbers: schema, unknown pack, cycles.
+    checked_lineage(packs_cfg, pack_name)
     packs = packs_cfg.get("packs", {})
-    if pack_name not in packs:
-        raise KeyError(f"Unknown pack '{pack_name}'.")
 
     pack_cfg = packs[pack_name]
     domain = str(pack_cfg.get("domain", "base"))
@@ -187,12 +203,14 @@ def plan_pack_expansion(
     can_replace = bool(allow_replace or ae_cfg.get("allow_replace", False))
 
     resolved = resolve_pack_skills(packs_cfg, pack_name)
-    existing_ids = {f"{item['repo']}:{item['path']}" for item in resolved}
+    # repo / path are optional in the schema: an entry without both has no skill id and never
+    # matches a candidate by id (it still matches by name and by similarity).
+    existing_ids = {sid for item in resolved if (sid := _config_skill_id(item))}
     existing_names = {item["name"] for item in resolved}
     existing_sigs: list[tuple[dict[str, Any], str, float]] = []
     for item in resolved:
-        sid = f"{item['repo']}:{item['path']}"
-        rec = champions_by_id.get(sid)
+        sid = _config_skill_id(item)
+        rec = champions_by_id.get(sid)  # None id: no champion
         sig = f"{rec.name} {rec.description}" if rec else item["name"]
         sc = rec.score.total if (rec and rec.score) else 0.0
         existing_sigs.append((item, sig, sc))
@@ -314,9 +332,16 @@ def apply_pack_expansion(
     packs_cfg: dict[str, Any],
     proposals: list[ExpansionProposal],
 ) -> int:
-    """Mutate packs_cfg in memory with approved ExpansionProposals; returns count applied."""
-    applied = 0
+    """Mutate packs_cfg in memory with approved ExpansionProposals; returns count applied.
+
+    Every target pack's schema and lineage (cycles) is checked before anything is changed;
+    proposals for packs that do not exist are skipped."""
+    validate_packs_config(packs_cfg)
     packs = packs_cfg.get("packs", {})
+    for name in dict.fromkeys(prop.pack_name for prop in proposals):
+        if name in packs:
+            checked_lineage(packs_cfg, name)
+    applied = 0
     for prop in proposals:
         pack = packs.get(prop.pack_name)
         if not isinstance(pack, dict):
@@ -351,27 +376,57 @@ def apply_pack_expansion(
 
 
 def resolve_pack_skills(packs_cfg: dict[str, Any], pack_name: str) -> list[dict[str, Any]]:
-    """Resolve `extends` inheritance chain for a pack, overriding duplicate slots cleanly."""
+    """Resolve `extends` inheritance chain for a pack, overriding duplicate slots cleanly.
+
+    The packs config is schema-validated first (ValueError on any wrong type)."""
+    lineage = checked_lineage(packs_cfg, pack_name)
+    packs = packs_cfg.get("packs", {})
+    ordered_by_slot: dict[str, dict[str, Any]] = {}
+    for name in lineage:
+        for item in packs[name].get("skills", []):
+            slot_key = item.get("slot") or item["name"]
+            ordered_by_slot[slot_key] = {**item, "source_pack": name}
+    return list(ordered_by_slot.values())
+
+
+def checked_lineage(packs_cfg: Any, pack_name: str) -> list[str]:
+    """The one entry check for every function that takes a pack name: schema (ValueError), unknown
+    pack (KeyError), then the lineage, which raises ValueError on a cycle."""
+    validate_packs_config(packs_cfg)
     packs = packs_cfg.get("packs", {})
     if pack_name not in packs:
         raise KeyError(f"Unknown pack '{pack_name}'. Available: {sorted(packs.keys())}")
+    return pack_lineage(packs, pack_name)
 
-    visited: set[str] = set()
-    ordered_by_slot: dict[str, dict[str, Any]] = {}
 
-    def _collect(name: str) -> None:
-        if name in visited:
-            raise ValueError(f"Circular pack inheritance detected at '{name}'.")
-        visited.add(name)
-        cfg = packs[name]
-        for parent in cfg.get("extends", []):
-            _collect(parent)
-        for item in cfg.get("skills", []):
-            slot_key = item.get("slot") or item["name"]
-            ordered_by_slot[slot_key] = {**item, "source_pack": name}
-
-    _collect(pack_name)
-    return list(ordered_by_slot.values())
+def pack_lineage(packs: dict[str, Any], pack_name: str) -> list[str]:
+    """``pack_name`` and every pack it extends, parents before children (depth-first post-order
+    over ``extends`` in listed order), each pack once: a shared ancestor (diamond) is applied
+    once, at its first position. Iterative, so chain length is not limited by the Python stack.
+    A cycle of any length raises ValueError naming it."""
+    IN_PROGRESS, DONE = 1, 2
+    state: dict[str, int] = {pack_name: IN_PROGRESS}
+    path = [pack_name]
+    stack = [(pack_name, 0)]  # (pack, index of the next parent to visit)
+    order: list[str] = []
+    while stack:
+        name, i = stack.pop()
+        parents = packs[name].get("extends", [])
+        if i < len(parents):
+            stack.append((name, i + 1))
+            parent = parents[i]
+            if state.get(parent) == IN_PROGRESS:
+                cycle = path[path.index(parent):] + [parent]
+                raise ValueError(f"Circular pack inheritance: {' -> '.join(cycle)}")
+            if parent not in state:
+                state[parent] = IN_PROGRESS
+                path.append(parent)
+                stack.append((parent, 0))
+            continue
+        state[name] = DONE
+        path.pop()
+        order.append(name)
+    return order
 
 
 def detect_trigger_collisions(
@@ -430,10 +485,39 @@ def build_semantic_diff(skill_name: str, old_content: str, new_content: str) -> 
 class PackManager:
     """Manages assembled skill directories, skills-lock.json, selective updates, and rollbacks."""
 
+    LOCK_NAME = "skills-lock.json"
+    BACKUP_DIRNAME = ".backups"
+    # Entries the manager owns in its root: no skill may be named like one (any case).
+    OWN_ENTRIES = (LOCK_NAME, BACKUP_DIRNAME)
+
     def __init__(self, target_dir: str | Path) -> None:
         self.target_dir = Path(target_dir)
-        self.lock_path = self.target_dir / "skills-lock.json"
-        self.backup_dir = self.target_dir / ".backups"
+        self.lock_path = self.target_dir / self.LOCK_NAME
+        self.backup_dir = self.target_dir / self.BACKUP_DIRNAME
+        self.skipped_unmanaged: list[str] = []  # names the last assemble() refused to overwrite
+
+    def skill_dir(self, name: Any) -> Path:
+        """``target_dir/<name>`` after checking ``name`` (safe_skill_dirname) and that the resolved
+        directory (following any existing symlink) is a direct child of the resolved root.
+        ValueError otherwise: the final guard before anything is written or removed."""
+        safe_skill_dirname(name)
+        for own in self.OWN_ENTRIES:
+            if name.casefold() == own.casefold():
+                raise ValueError(f"unsafe skill name {name!r}: collides with the skill manager's own {own!r}")
+        root = self.target_dir.resolve()
+        if (root / name).resolve().parent != root:
+            raise ValueError(f"skill '{name}' resolves outside {root}; refusing to write")
+        return root / name
+
+    def _managed_dirs(self, names: Any) -> list[Path]:
+        """Directories of lockfile names that are safe; unsafe lock entries are never touched."""
+        out: list[Path] = []
+        for name in names:
+            try:
+                out.append(self.skill_dir(name))
+            except ValueError:
+                continue
+        return out
 
     def _read_lock(self) -> dict[str, Any]:
         if not self.lock_path.exists():
@@ -465,11 +549,10 @@ class PackManager:
             return []
         lock = self._read_lock()
         removed: list[str] = []
-        for name in sorted(lock.get("skills", {}).keys()):
-            sdir = self.target_dir / name
+        for sdir in self._managed_dirs(sorted(lock.get("skills", {}).keys())):
             if sdir.is_dir():
                 shutil.rmtree(sdir)
-                removed.append(name)
+                removed.append(sdir.name)
         if self.backup_dir.is_dir():
             shutil.rmtree(self.backup_dir)
         self.lock_path.unlink(missing_ok=True)
@@ -510,28 +593,38 @@ class PackManager:
         update_policy: str = "track-with-diff",
         prune_previous: bool = False,
     ) -> list[CollisionWarning]:
-        """Write resolved skills (plus bundled assets) into target_dir/<name>/ and record lockfile."""
+        """Write resolved skills (plus bundled assets) into target_dir/<name>/ and record lockfile.
+
+        Every name is checked (``skill_dir``) before anything is written: one unsafe name raises
+        ValueError and nothing changes. A destination that already exists but is not a skill this
+        lockfile manages belongs to the user, whatever its name: it is never overwritten, only
+        recorded in ``self.skipped_unmanaged``."""
+        for item in skill_payloads:
+            self.skill_dir(item["name"])
         self.target_dir.mkdir(parents=True, exist_ok=True)
         lock = self._read_lock()
         previous_managed = set(lock.get("skills", {}).keys())
         incoming_names = {item["name"] for item in skill_payloads}
 
         if prune_previous:
-            for old_name in sorted(previous_managed - incoming_names):
-                old_dir = self.target_dir / old_name
+            for old_dir in self._managed_dirs(sorted(previous_managed - incoming_names)):
                 if old_dir.is_dir():
                     shutil.rmtree(old_dir)
-                lock.get("skills", {}).pop(old_name, None)
+                lock.get("skills", {}).pop(old_dir.name, None)
 
         lock["pack"] = pack_name
         lock["update_policy"] = update_policy
         now = datetime.now(timezone.utc).isoformat()
 
         desc_pairs: list[tuple[str, str]] = []
+        self.skipped_unmanaged = []
         for item in skill_payloads:
             name = item["name"]
             content = item["raw_content"]
-            skill_dir = self.target_dir / name
+            skill_dir = self.skill_dir(name)
+            if os.path.lexists(skill_dir) and name not in previous_managed:
+                self.skipped_unmanaged.append(name)
+                continue
             skill_dir.mkdir(parents=True, exist_ok=True)
             (skill_dir / "SKILL.md").write_text(content, encoding="utf-8")
 
@@ -563,8 +656,8 @@ class PackManager:
         bundle_dir: str | Path | None = None,
     ) -> str:
         """Apply user's explicit decision on an incoming skill update."""
+        skill_file = self.skill_dir(skill_name) / "SKILL.md"
         lock = self._read_lock()
-        skill_file = self.target_dir / skill_name / "SKILL.md"
         if not skill_file.exists():
             raise FileNotFoundError(f"Skill '{skill_name}' is not installed in {self.target_dir}.")
 
@@ -577,7 +670,7 @@ class PackManager:
         now = datetime.now(timezone.utc).isoformat()
         if decision == "side-by-side":
             alt_name = f"{skill_name}-v2"
-            alt_dir = self.target_dir / alt_name
+            alt_dir = self.skill_dir(alt_name)
             alt_dir.mkdir(parents=True, exist_ok=True)
             (alt_dir / "SKILL.md").write_text(new_content, encoding="utf-8")
             bundled_count = self._copy_bundle(bundle_dir, alt_dir)
@@ -627,6 +720,7 @@ class PackManager:
 
     def rollback(self, skill_name: str) -> str:
         """Restore the most recent backup of a replaced skill."""
+        skill_file = self.skill_dir(skill_name) / "SKILL.md"
         lock = self._read_lock()
         entry = lock["skills"].get(skill_name)
         if not entry or not entry.get("last_backup"):
@@ -636,7 +730,6 @@ class PackManager:
         if not backup_path.exists():
             raise FileNotFoundError(f"Backup file missing: {backup_path}")
 
-        skill_file = self.target_dir / skill_name / "SKILL.md"
         shutil.copy2(backup_path, skill_file)
         restored_content = skill_file.read_text(encoding="utf-8")
         entry["content_hash"] = compute_content_hash(restored_content)

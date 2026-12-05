@@ -190,6 +190,19 @@ class RunnerTest(_RepoCase):
         self.assertIsNone(result.error, result.error)
         self.assertEqual([c.name for c in result.cases], ["test_ac_calc_1"])
 
+    def test_ac_verify_engine_92_unselected_prefix_collision_does_not_fail_run(self) -> None:
+        # `-k ac_calc_1` also collects test_ac_calc_10; its failure must not
+        # leak into a run whose selected cases all passed.
+        (self.root / "tests" / "test_calc.py").write_text(
+            TEST_CALC + "\n    def test_ac_calc_10(self):\n        self.assertEqual(add(1, 1), 3)\n")
+        result = run_tests(self.root, self.cfg, select=["AC-calc-1"])
+        self.assertIsNone(result.error, result.error)
+        self.assertEqual([c.name for c in result.cases], ["test_ac_calc_1"])
+        self.assertEqual(result.exit_code, 0)
+        failing = run_tests(self.root, self.cfg, select=["AC-calc-10"])
+        self.assertEqual([(c.name, c.status) for c in failing.cases], [("test_ac_calc_10", "failed")])
+        self.assertEqual(failing.exit_code, 1)
+
     def test_run_without_clean_uses_working_tree(self) -> None:
         result = run_tests(self.root, self.cfg, clean=False)
         self.assertIsNone(result.error, result.error)

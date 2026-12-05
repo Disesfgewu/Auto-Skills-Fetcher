@@ -1,0 +1,106 @@
+---
+feature: mcp-server
+paths:
+  - src/auto_skills_fetcher/mcp_server.py
+  - src/auto_skills_fetcher/agent_mcp.py
+  - src/auto_skills_fetcher/config_schema.py
+  - src/auto_skills_fetcher/pack_manager.py
+  - src/auto_skills_fetcher/pinning.py
+---
+# mcp-server — P0 Skills-over-MCP
+
+每個 bundle 以一個 stdio MCP server（`skillpack-<bundle>`）提供技能：agent 透過
+`list_skills` / `load_skill` / `read_skill_file` 三個工具與 `skill://{name}/SKILL.md`
+資源按需載入技能內容；`skillpack mcp install` 以各 agent 的 CLI 把 server 註冊進
+claude / codex / agy(gemini)。
+
+實作在本規格建立前已存在，因此全部標為 legacy：不要求紅燈紀錄，改以突變測試證明測試有效。
+每條 AC 以 `tests/x.py::Class::test_name` 對應單一測試案例（JUnit classname + name）。
+AC-1 至 AC-8 為原始驗收條件（已改對應到最能證明該條件的單一測試，其中數條採用並改寫自
+Codex 第 1 輪提出的測試）；AC-9 起為補強測試，逐一涵蓋其餘行為與突變缺口。
+
+## 原始驗收條件
+
+- [AC-mcp-server-1] `tests/test_mcp_server.py::McpServerTests::test_skill_without_disk_cache_is_served_from_registry` 技能內容來自 registry 的 raw_content：磁碟快取不存在時仍收錄該技能並可 load_skill（tree hash 以空快取計算），只有 read_skill_file 因缺快取回「file not found」錯誤；未通過安全掃描（blocked）的技能不收錄 (legacy)
+- [AC-mcp-server-2] `tests/test_mcp_server.py::McpServerTests::test_list_and_load_skill` list_skills 回傳名稱與描述、load_skill 回傳完整 SKILL 內容、未收錄（被封鎖）的技能回 not found；server 只暴露 list_skills / load_skill / read_skill_file 三個工具 (legacy)
+- [AC-mcp-server-3] `tests/test_mcp_server.py::McpServerTests::test_read_skill_file_blocks_traversal` read_skill_file 只接受技能目錄內的相對路徑，拒絕 `..` 與絕對路徑的目錄穿越，合法相對路徑回傳檔案內容 (legacy)
+- [AC-mcp-server-4] `tests/test_mcp_server.py::McpServerTests::test_unknown_bundle_exits_nonzero` 以不存在的 bundle 啟動 server（main）時回傳 2、在 stderr 列出可用 bundle、stdout 保持乾淨（不污染 stdio 協定） (legacy)
+- [AC-mcp-server-5] `tests/test_agent_mcp.py::AgentMcpTests::test_server_command_exact_argv_with_spaces` server 啟動指令為完整且固定的 argv（sys.executable -m auto_skills_fetcher.mcp_server --bundle … 與三個絕對路徑，含空白路徑不拆分）；server_env 指向套件的 src；claude / codex / agy / gemini 各自產生完全正確的 add 指令（env 旗標位於 <name> 之前） (legacy)
+- [AC-mcp-server-6] `tests/test_agent_mcp.py::AgentMcpTests::test_install_continues_after_remove_failure_and_reports_errors` install 對每個 agent 先 remove 再 add（remove 失敗不影響後續 add，冪等），uninstall 只 remove；以 capture_output/text/check=False 執行 CLI；add/remove 失敗時回報去除空白的 stderr；agent CLI 不存在時 install / uninstall 皆略過而非執行 (legacy)
+- [AC-mcp-server-7] `tests/test_agent_mcp.py::AgentMcpTests::test_all_configs_backed_up_before_first_cli_call` 第一個 agent CLI 執行前四個 agent 的設定檔都已原樣備份且 manifest 列出全部；plan_install 只預覽不改檔；backup_info 回填備份 ts 與目錄；備份失敗（copy2 OSError）即中止、不執行任何 CLI (legacy)
+- [AC-mcp-server-8] `tests/test_agent_mcp.py::AgentMcpTests::test_native_reinstall_backs_up_old_bytes_and_preserves_user_skill` `all` 依序展開成 claude/codex/agy/gemini、未知 agent 拒絕；claude 原生技能安裝不覆寫使用者自有的技能資料夾，重裝前把舊的受管技能與 skills-lock.json 原樣備份到 <backup>/claude-native；lock 記錄 skill_id 的 repo 與（可含冒號的）path；只有使用者技能時不安裝也不備份 (legacy)
+
+## Server 補強（tests/test_mcp_server.py）
+
+- [AC-mcp-server-9] `tests/test_mcp_server.py::McpServerTests::test_resolve_skips_blocked_and_missing` resolve_bundle_skills 略過 blocked 與 registry 查無的技能；同名多筆時取分數最高者 (legacy)
+- [AC-mcp-server-10] `tests/test_mcp_server.py::McpServerTests::test_resolve_logs_skipped_skills_to_stderr` 略過的技能以 `[skillpack-mcp] warning:` 前綴寫到 stderr (legacy)
+- [AC-mcp-server-11] `tests/test_mcp_server.py::McpServerTests::test_bundle_skill_names_sources` bundle 技能名稱依序來自 from_pack 再加 skills 條目（字串、name 優先於 id、空條目略過、去重）；builtin bundle 不含 registry 技能；is_builtin 只對含 builtin 鍵的 dict 為 True (legacy)
+- [AC-mcp-server-12] `tests/test_mcp_server.py::McpServerTests::test_load_bundles_adds_builtin_verify` load_bundles 永遠補上內建 verify bundle；空的 YAML 視為空設定 (legacy)
+- [AC-mcp-server-13] `tests/test_mcp_server.py::McpServerTests::test_default_path_prefers_cwd_then_package_root` 預設設定路徑優先使用工作目錄中存在的檔案（解析為絕對路徑），否則退回套件根目錄 (legacy)
+- [AC-mcp-server-14] `tests/test_mcp_server.py::McpServerTests::test_pinned_skill_serves_matching_version` pin 的技能提供 tree hash 相符的版本（即使分數較低）；有暫存更新時標記 pending_update 並在 list_skills 顯示 (legacy)
+- [AC-mcp-server-15] `tests/test_mcp_server.py::McpServerTests::test_unpinned_or_unstaged_skill_has_no_pending_flag` 未 pin（或 pin 為空）的技能取最高分版本、使用 registry 記錄的 tree hash，且不標 pending_update (legacy)
+- [AC-mcp-server-16] `tests/test_mcp_server.py::McpServerTests::test_pinned_skill_with_other_version_warns_and_flags` pin 的版本不在 registry 時仍提供現有版本、標 pending_update，並在 stderr 警告（兩個 hash 各顯示前 12 碼），直到 `skillpack bundle approve` 採用新版（設計文件 §6.1 第 7 點：已固定的版本不被覆寫，新版存為 pending） (legacy)
+- [AC-mcp-server-17] `tests/test_mcp_server.py::McpServerTests::test_complete_unicode_content_and_exact_lookup` load_skill 原樣回傳長篇 Unicode 內容（不截斷、不改寫換行）；名稱精確比對（大小寫、空字串、前綴皆 not found）；恰好三個工具 (legacy)
+- [AC-mcp-server-18] `tests/test_mcp_server.py::McpServerTests::test_server_tools_and_resource_return_content` MCP 工具 list_skills / load_skill / read_skill_file 與資源 skill://{name}/SKILL.md 經 server 實際呼叫回傳正確內容 (legacy)
+- [AC-mcp-server-19] `tests/test_mcp_server.py::McpServerTests::test_read_skill_file_errors` read_skill_file 的錯誤訊息：未知技能、空／絕對／含 `..` 路徑、指向技能根目錄、檔案不存在、超過 MAX_FILE_BYTES（剛好等於上限可讀）、非 UTF-8 (legacy)
+- [AC-mcp-server-20] `tests/test_mcp_server.py::McpServerTests::test_read_skill_file_blocks_existing_secret_and_symlink_escape` 所有逃逸路徑（含指向技能目錄外真實檔案的符號連結）都回錯誤且不洩漏內容 (legacy)
+- [AC-mcp-server-21] `tests/test_mcp_server.py::McpServerTests::test_unknown_bundle_real_process_exit_and_clean_stdout` 以真實子程序啟動未知 bundle：exit 2、stdout 為空、stderr 列出全部可用 bundle（含 verify），不因 DB／packs 不存在而走錯分支 (legacy)
+- [AC-mcp-server-22] `tests/test_mcp_server.py::McpServerTests::test_main_requires_bundle_argument` 未給 --bundle 時 argparse 以 exit 2 結束 (legacy)
+- [AC-mcp-server-23] `tests/test_mcp_server.py::McpServerTests::test_main_error_exits` bundles 設定讀不到、YAML 語法錯誤或結構不是 mapping、所選 bundle 條目結構錯誤（非 mapping、pins 非 mapping、skills 非 list、from_pack 非字串）、registry 不存在、bundle（含 packs YAML 損毀，或 packs 結構錯誤：非 mapping、packs 非 mapping、所用 pack 非 mapping、extends／skills 非 list、skill 條目非 mapping）無法解析時皆回 2 並在 stderr 說明，stdout 為空 (legacy)
+- [AC-mcp-server-24] `tests/test_mcp_server.py::McpServerTests::test_main_builtin_bundle_dispatch` builtin bundle 交給 verify MCP server 執行並回傳其結束碼；未知 builtin 回 2 且不啟動 (legacy)
+- [AC-mcp-server-25] `tests/test_mcp_server.py::McpServerTests::test_main_serves_bundle` 正常 bundle 以解析出的技能建立 server 並執行，回 0，啟動訊息只寫 stderr (legacy)
+
+## Agent 註冊補強（tests/test_agent_mcp.py）
+
+- [AC-mcp-server-26] `tests/test_agent_mcp.py::AgentMcpTests::test_server_command_uses_absolute_paths` server_command 的 --db / --packs-config / --bundles-config 為絕對路徑 (legacy)
+- [AC-mcp-server-27] `tests/test_agent_mcp.py::AgentMcpTests::test_build_add_command_per_agent` claude / codex / agy 的 add 與 remove 指令格式正確，不支援的 agent 拋 ValueError (legacy)
+- [AC-mcp-server-28] `tests/test_agent_mcp.py::AgentMcpTests::test_install_removes_then_adds` install 先 remove 再 add，成功回 installed (legacy)
+- [AC-mcp-server-29] `tests/test_agent_mcp.py::AgentMcpTests::test_missing_cli_is_skipped` 缺少 CLI 的 agent 略過，其他 agent 照常安裝 (legacy)
+- [AC-mcp-server-30] `tests/test_agent_mcp.py::AgentMcpTests::test_add_failure_reports_stderr` add 失敗時回報 stderr，不影響其他 agent (legacy)
+- [AC-mcp-server-31] `tests/test_agent_mcp.py::AgentMcpTests::test_uninstall_only_removes` uninstall 只執行 remove (legacy)
+- [AC-mcp-server-32] `tests/test_agent_mcp.py::AgentMcpTests::test_expand_agents` `all` 展開為所有支援的 agent，單一 agent 原樣回傳 (legacy)
+- [AC-mcp-server-33] `tests/test_agent_mcp.py::AgentMcpTests::test_gemini_add_command` gemini 的 add 指令（-e、-s 位於 <name> 前）與 remove 指令格式正確 (legacy)
+- [AC-mcp-server-34] `tests/test_agent_mcp.py::AgentMcpTests::test_gemini_missing_cli_is_skipped` gemini CLI 不存在時略過、不執行任何指令 (legacy)
+- [AC-mcp-server-35] `tests/test_agent_mcp.py::AgentMcpTests::test_install_backs_up_configs` install 前備份 claude / codex 設定；rollback 只還原 skillpack-* 項目，保留使用者其後的其他變更（含多行字串與多行陣列內看似表頭的文字）；還原結果不是合法 TOML 時拒絕寫入、回報 failed 並保留原檔 (legacy)
+- [AC-mcp-server-36] `tests/test_agent_mcp.py::AgentMcpTests::test_install_aborts_when_backup_fails` 備份失敗時 install 中止且不執行任何 CLI (legacy)
+- [AC-mcp-server-37] `tests/test_agent_mcp.py::AgentMcpTests::test_install_native_claude_skips_user_skills` claude 原生技能安裝略過使用者技能、複製 references，重裝時備份受管技能與 lockfile (legacy)
+- [AC-mcp-server-38] `tests/test_agent_mcp.py::AgentMcpTests::test_plan_install_diff` plan_install 只列 mcpServers 片段與 codex TOML 的差異（含未變更的 context 行），缺設定檔時標示由 agent CLI 管理 (legacy)
+- [AC-mcp-server-39] `tests/test_agent_mcp.py::AgentMcpTests::test_builtin_module_resolution` builtin_module：bundles.yaml 明確條目決定（builtin 鍵映射模組、無 builtin 或未知 builtin 為 None），檔案缺少／為空／無 bundles 時退回同名內建；builtin bundle 的 server 指令為 python -m <module> (legacy)
+- [AC-mcp-server-40] `tests/test_agent_mcp.py::AgentMcpTests::test_error_text_falls_back_to_stdout_then_exit_code` CLI 失敗訊息依序取去除空白後非空的 stderr、stdout，否則 `exit code N`（只有空白的 stderr 不會遮蔽 stdout） (legacy)
+- [AC-mcp-server-41] `tests/test_agent_mcp.py::AgentMcpTests::test_runner_oserror_is_reported` 執行 CLI 拋 OSError 時 install / uninstall 回報 failed 而非崩潰 (legacy)
+- [AC-mcp-server-42] `tests/test_agent_mcp.py::AgentMcpTests::test_uninstall_aborts_when_backup_fails` 備份失敗時 uninstall 中止，每個 agent 回報 backup failed 且不執行任何 CLI (legacy)
+- [AC-mcp-server-43] `tests/test_agent_mcp.py::AgentMcpTests::test_unsupported_agent_rejected_before_backup` 不支援的 agent 在備份前即被拒絕 (legacy)
+- [AC-mcp-server-44] `tests/test_agent_mcp.py::AgentMcpTests::test_config_file_locations` 各 agent 在 user / project scope 的 MCP 設定檔位置正確（HOME 於呼叫時解析）；原生技能目錄位置正確 (legacy)
+- [AC-mcp-server-45] `tests/test_agent_mcp.py::AgentMcpTests::test_plan_install_exact_entries_per_agent` plan_install 對 claude（type stdio）/ agy（disabled false）/ gemini 產生精確的 JSON 項目，對空的 codex 設定產生精確的 TOML 區塊與 unified diff (legacy)
+- [AC-mcp-server-46] `tests/test_agent_mcp.py::AgentMcpTests::test_plan_install_reinstall_is_no_change` 已安裝相同項目時 plan_install 回報無變更（codex 的相同區塊後面接著使用者表格時亦然；過期的區塊則被替換）；設定不是 JSON 物件時標示由 agent CLI 管理 (legacy)
+- [AC-mcp-server-47] `tests/test_agent_mcp.py::AgentMcpTests::test_toml_helpers_preserve_user_text` TOML 切分只移出 skillpack-* 的表格（雙引號／單引號名稱、子表與其自身的陣列表）；表頭依 TOML 鍵語法解析（引號鍵可含 `.`、`[`、`]`，允許空白與行尾註解，多行陣列／行內表格的續行與多行字串（"""、'''）的內容都不是表頭，字串與註解內的括號不計入巢狀深度），任何表頭（含使用者的 `[[array]]` 與 `[profiles."[user]"]`）都會結束前一個表格，使用者文字與註解逐字保留；TOML 區塊與 JSON 片段格式固定且保留非 ASCII (legacy)
+- [AC-mcp-server-48] `tests/test_agent_mcp.py::AgentMcpTests::test_backup_configs_manifest_and_unique_dirs` 備份目錄以時間戳命名、同時間戳時加 -1、-2 遞增；manifest 記錄 created_at、scope、files、absent 並以兩格縮排輸出；重複列出的 agent 不出錯；list_backups 依序列出 (legacy)
+- [AC-mcp-server-49] `tests/test_agent_mcp.py::AgentMcpTests::test_backup_manifest_keeps_non_ascii_paths` manifest 原樣保留非 ASCII 路徑 (legacy)
+- [AC-mcp-server-50] `tests/test_agent_mcp.py::AgentMcpTests::test_list_backups_skips_invalid_entries` list_backups 在無備份時回空清單，略過非目錄、缺 manifest、manifest 損毀、非檔案，或 JSON 合法但不是物件／files 不是物件的項目 (legacy)
+- [AC-mcp-server-51] `tests/test_agent_mcp.py::AgentMcpTests::test_rollback_rejects_bad_ids` rollback 拒絕空字串、`.`、`..` 與含路徑分隔的備份 id，不存在的備份拋 FileNotFoundError (legacy)
+- [AC-mcp-server-52] `tests/test_agent_mcp.py::AgentMcpTests::test_rollback_handles_missing_sections_and_absent_configs` rollback 處理備份時沒有 mcpServers 的設定、整個目錄已消失的設定（重建）、備份時不存在但之後出現的 codex TOML（移除 skillpack 項目），寫回保留非 ASCII 與兩格縮排 (legacy)
+- [AC-mcp-server-53] `tests/test_agent_mcp.py::AgentMcpTests::test_rollback_reports_unreadable_configs` 目前設定不是合法 JSON 物件時 rollback 回報 failed 且不覆寫該檔 (legacy)
+- [AC-mcp-server-54] `tests/test_agent_mcp.py::AgentMcpTests::test_atomic_write_keeps_mode_and_creates_parents` 原子寫入會建立上層目錄、保留原檔權限、不留下暫存檔 (legacy)
+
+## 第 5 輪補強（Codex 第 5 輪阻擋項目）
+
+- [AC-mcp-server-55] `tests/test_agent_mcp.py::AgentMcpTests::test_ac_mcp_server_55_toml_keys_decoded_or_refused` TOML 表頭鍵依 TOML 1.0 規則解碼：基本字串支援 `\b \t \n \f \r \" \\ \uXXXX \UXXXXXXXX`（結果與 tomllib 相同），單引號字串不處理跳脫，裸鍵、點分鍵前後空白與 `[[...]]` 陣列表皆可解析；`\U` 跳脫鍵的使用者表格接在 skillpack 表格後仍完整保留。無法解碼的鍵（`\x`、`\e`、位數不足、代理區或超出範圍的碼位）或深度 0 處無法解析的表頭，切分即拒絕並說明「無法解析 TOML 表頭」，rollback 回報 failed 且原檔不變、不留暫存檔；以行內表格或點分鍵寫成的 skillpack 項目無法以表格切分時，還原後再以 TOML 解析比對，非 skillpack 內容須與目前相同、skillpack 項目須與備份相同（表格順序與 nan 不影響比對），不符即拒絕寫入（「還原結果與預期不符」）；備份本身無法解析時也拒絕
+- [AC-mcp-server-56] `tests/test_agent_mcp.py::AgentMcpTests::test_ac_mcp_server_56_no_toml_parser_refuses_to_write` 沒有可用的 TOML 解析器（Python 3.10 且未安裝 tomli）時，rollback 不寫入 codex 設定（含備份時不存在的設定），回報 failed 並說明「找不到 TOML 解析器」與需安裝 tomli，原檔不變；pyproject 對 Python 3.11 以下宣告 `tomli>=1.1` 依賴
+- [AC-mcp-server-57] `tests/test_agent_mcp.py::AgentMcpTests::test_ac_mcp_server_57_builtin_module_rejects_wrong_structures` builtin_module 只在設定檔不存在、空文件／null、`bundles` 缺少或為 null、或未列出該 bundle 時退回同名內建；頂層或 `bundles` 為 list／false／0／字串、該 bundle 條目不是 mapping（含 null）、YAML 語法錯誤、非 UTF-8 或無法讀取時都不視為內建（server 指令改為一般 mcp_server，由其回報結構錯誤）
+- [AC-mcp-server-58] `tests/test_mcp_server.py::McpServerTests::test_ac_mcp_server_58_wrong_config_structures_exit_2` load_yaml 只把空文件與 null 視為空設定，其他值原樣回傳；bundles 設定頂層或 `bundles` 為 list／false／0／字串時 load_bundles 拋 ValueError，server 以 exit 2 結束、在 stderr 說明結構錯誤、stdout 為空，且不啟動內建 verify server；packs 設定即使 bundle 未使用 from_pack 也必須是 mapping（list／false／0 或 packs 非 mapping 皆 exit 2），空文件／null／空 packs 則照常提供技能
+
+## 第 6 輪補強（Codex 第 6 輪阻擋項目與自我對抗檢查）
+
+packs / bundles 設定的結構檢查集中在 `config_schema.py`（單一 schema：每個欄位的型別、必填或選填、允許值；未知欄位允許），
+所有讀取這兩份設定的程式（mcp_server、pack_manager、pinning）都先檢查再使用，解析函式因此可假設結構正確。
+
+- [AC-mcp-server-59] `tests/test_agent_mcp.py::AgentMcpTests::test_ac_mcp_server_59_toml_lines_split_only_on_lf_and_crlf` TOML 處理只以 LF 與 CRLF 斷行：`str.splitlines` 會另外斷開的字元（VT、FF、FS/GS/RS、U+0085、U+2028、U+2029）出現在基本字串、字面字串、多行基本字串、多行字面字串或註解中，其後看似表頭的文字都不會被切成表頭（skillpack 表格在使用者表格之前或之後皆然）；TOML 允許的 U+0085／U+2028／U+2029 在 rollback 後完整保留，TOML 禁止的控制字元則因設定不是合法 TOML 而拒絕寫入、原檔不變；plan_install 與差異顯示也使用相同的斷行規則；未結束的單行字串（不合法 TOML）讓掃描結束而不拋出 IndexError；巢狀括號逐層關閉（`[1], [2],` 之後陣列仍未關閉，下一行的 `[3],` 是陣列內容而非表頭）
+- [AC-mcp-server-60] `tests/test_agent_mcp.py::AgentMcpTests::test_ac_mcp_server_60_toml_bytes_crlf_bom_and_comments_preserved` codex 設定以原始位元組讀寫（不做換行轉換）：CRLF 檔案 rollback 後使用者文字逐位元組保留（含多行字串內的 CRLF），備份中以 CRLF 寫成的 skillpack 區塊原樣還原；UTF-8 BOM 先移開再解析、寫回時保留（備份中的 BOM 不帶入還原區塊），plan_install 比對既有項目時不計換行差異：以 CRLF（含 BOM 或混合換行）寫成的相同項目判斷為「無變更」且不改檔，需要變更時新區塊與分隔空行採用檔案原本的換行風格（混合時取多數，各半時用 LF），並保留 BOM；skillpack 表格末尾的註解屬於其後的使用者內容（我們從不寫註解），切分時留在使用者文字中，註解之前的空行與表格內部（含多行陣列內）的註解仍屬於該表格；不是裸鍵的 server 名稱與 env 鍵（如 bundle `a.b`）以引號鍵寫出，不會變成巢狀表格，plan_install 重裝時仍判斷為無變更；非 UTF-8 的設定拒絕寫入、plan_install 標示由 agent CLI 管理
+- [AC-mcp-server-61] `tests/test_agent_mcp.py::AgentMcpTests::test_ac_mcp_server_61_wrong_json_types_and_corrupt_manifest_are_reported` JSON 設定的 `mcpServers` 不是物件（list、字串、數字、布林）時，plan_install 標示由 agent CLI 管理，rollback 回報 failed（「mcpServers is not a JSON object」）且不改寫檔案（目前設定或備份皆然），缺少或 null 視為沒有 server；有 BOM 的 JSON 設定可讀取；設定檔是符號連結時寫入連結目標、連結保留且不留暫存檔；備份 manifest 損毀（不是 JSON 物件、非 UTF-8、files／absent 不是物件、項目不是物件、source 缺少或不是非空字串、kind 不是 json／toml、backup 缺少、非字串、空字串、絕對路徑或含 `..`）時 rollback 拋出指名該 manifest 的 ValueError 且不改任何設定，manifest 不存在時為 FileNotFoundError，存在但無法讀取（目錄、stat 權限錯誤）時為 ValueError；設定檔只有「不存在」才視為缺少（不用 is_file 當作讀取前的閘門）：設定路徑是目錄時備份失敗、install／uninstall 不執行任何 CLI，rollback 對目錄或 stat 失敗的設定回報 failed 而非「unchanged」，路徑經過檔案也是錯誤；缺少的區段與缺少 kind（舊版 manifest，視為 json）則照常還原
+- [AC-mcp-server-62] `tests/test_mcp_server.py::McpServerTests::test_ac_mcp_server_62_schema_wrong_types_exit_2` 以性質測試逐一把 packs 與 bundles 設定的每個欄位（version、packs、各 pack、description、domain、update_policy 允許值、hysteresis_margin 與 min_score 為 -1000000 至 1000000 的有限數值（10**400 等超大整數不轉成浮點數即拒絕）、extends 須列出存在的 pack、auto_expand 及其 enabled／allow_replace／min_score／max_skills／max_add_per_run（後兩者為 0 至 1000000 的整數）、skills 與每個技能條目的 name（必填非空字串）、slot、repo、path、url、local_path、description；bundles、各 bundle、description、from_pack、builtin、skills 條目、pins 與其值）以及 pack／bundle／pin 名稱換成錯誤型別（list、mapping、整數、浮點數、布林、null、空字串、字串）時，server 一律以 exit 2 結束、stderr 以 `[skillpack-mcp] error:` 開頭並指出該欄位、沒有 traceback、stdout 為空，且不啟動任何 server；所有設定（bundles 頂層、每個 bundle、packs）都在任何分支之前檢查，因此每一種錯誤設定分別搭配一般 bundle 與內建 verify bundle 都是 exit 2、不啟動 server；packs 設定不存在只影響一般 bundle（內建 verify 照常啟動），存在但無法讀取（例如是目錄）時內建 bundle 也是 exit 2；任一 bundle 結構錯誤都會擋下所有 bundle；以真實子程序重現回報案例（技能條目 name 為 list）亦為 exit 2 且無 traceback
+- [AC-mcp-server-63] `tests/test_mcp_server.py::McpServerTests::test_ac_mcp_server_63_pack_manager_and_pinning_validate_before_use` 所有設定 YAML 都經由同一個讀取函式 `config_schema.load_yaml_file`：巢狀過深（RecursionError）、語法錯誤、非 UTF-8 或其他讀取錯誤一律成為指名檔案的 `ConfigReadError`（同時是 ValueError 與 YAMLError），檔案不存在仍為 FileNotFoundError；mcp_server.load_yaml／load_bundles、pack_manager.load_yaml_config、pinning.load_bundles_doc 皆如此，load_pinned_hashes 回傳空集合讓同步繼續，builtin_module 視為非內建。相鄰的讀取點使用同一個 schema：`pack_manager.load_yaml_config` 只把空文件與 null 視為空設定，頂層不是 mapping 時拋出指名檔案的 ValueError（不再默默變成 `{}`）；`resolve_pack_skills`、`apply_pack_expansion` 與 `plan_pack_expansion` 先檢查 packs 設定（在任何 float()／int() 之前），任何錯誤型別或超出範圍的數值都是 ValueError（不是 TypeError 或 OverflowError）且不修改設定，錯誤訊息不印出超大整數；`pinning.load_bundles_doc` 不以 is_file 當閘門：只有檔案不存在（含上層目錄不存在）時回傳預設空文件，目錄、無讀取權限、路徑經過檔案皆為 ConfigReadError，create_bundle 不覆寫；它檢查整份 bundles 設定，錯誤結構拋出以檔案路徑開頭的 ValueError、不再強制改成空文件，因此 create_bundle 不會覆寫使用者的檔案；`load_pinned_hashes` 遇到錯誤設定回傳空集合讓同步繼續
+- [AC-mcp-server-64] `tests/test_mcp_server.py::McpServerTests::test_ac_mcp_server_64_unusual_files_and_paths_are_errors_not_crashes` read_skill_file 對含 NUL 的路徑回傳路徑錯誤；對超大檔案只經由 open() 的檔案代號讀取，每次要求的位元組數與實際讀到的總量都不超過上限加一（攔截真實檔案代號驗證），不把整個檔案讀進記憶體即回報過大；路徑解析、檔案類型判斷、大小查詢與讀取整段都受保護，檔案狀態以 os.stat 自行判斷（不用會吞掉錯誤的 Path.is_file）：不存在或路徑經過檔案（NotADirectoryError）、目錄、FIFO 等非一般檔案皆為 not found（FIFO 不會被開啟），resolve（含 RuntimeError 符號連結迴圈）、os.stat（例如 PermissionError，Path 方法維持真實實作）、fstat、open、read 任一步驟出錯都回傳「cannot read file '<path>': <原因>」錯誤訊息而非拋出例外，無法讀取的檔案亦同，BOM／CRLF／U+2028 內容原樣回傳；巢狀過深的 YAML（解析器 RecursionError）在 bundles 或 packs 設定中都是 exit 2，builtin_module 視為非內建；有 BOM 與 CRLF 的 YAML 設定正常提供技能，非 UTF-8 的設定為 exit 2
+- [AC-mcp-server-65] `tests/test_mcp_server.py::McpServerTests::test_ac_mcp_server_65_pack_inheritance_diamond_and_cycles` pack 繼承以單一迭代式深度優先走訪（`pack_manager.pack_lineage`，分開記錄「走訪中」與「已完成」，不受 Python 呼叫堆疊深度限制）解析：菱形繼承（含兩條 300 層的分支與重複列出的父 pack）中共同祖先只解析一次、出現在第一次走到的位置（父在子之前、依 extends 列出順序），後面的 pack 覆寫同一 slot 時保留該 slot 原本的位置；5000 層的合法長鏈正常解析；自我繼承、兩個 pack 互相繼承、菱形後方的循環與 1100 個 pack 的長循環都拋出以「Circular pack inheritance: 」開頭並列出循環路徑（如 `leaf -> x -> leaf`）的 ValueError——所有接受 pack 名稱的入口（resolve_pack_skills、bundle_skill_names、plan_pack_expansion、apply_pack_expansion、checked_lineage）都先經由 `checked_lineage` 檢查 schema、未知 pack 與循環，再做任何提早返回或修改：每種循環搭配 auto_expand 啟用／停用／未設定都回報循環且設定不被修改（plan_pack_expansion 不會因停用而略過檢查），沒有循環的停用 pack 照常回傳空提案，未知 pack 在 plan 與 checked_lineage 為 KeyError、在 apply 中略過；apply_pack_expansion 接受菱形設定；經由 server 主程式時菱形、深菱形與長鏈照常提供技能，各種循環則 exit 2、stderr 說明循環、沒有 traceback、不啟動 server
+- [AC-mcp-server-66] `tests/test_mcp_server.py::McpServerTests::test_ac_mcp_server_66_optional_fields_may_be_omitted_everywhere` schema 中的選填欄位在所有使用處都以安全方式讀取：以性質測試產生只含必填欄位的最小設定（含空 pack、只有 repo 或只有 path 的技能條目），以及把 packs 設定的每個選填欄位（version、packs、被繼承的 pack、description、domain、update_policy、hysteresis_margin、extends、auto_expand 及其各子欄位、skills、技能條目的 slot／repo／path／url／local_path／description／未知欄位）逐一移除的設定，checked_lineage、resolve_pack_skills、bundle_skill_names、plan_pack_expansion（有候選技能）與 apply_pack_expansion（含 replace）都不拋出例外（唯一例外是移除 packs 後該 pack 不存在的 KeyError）；缺少 repo 或 path 的條目沒有技能 id，不會把 id 為 `repo:None` 的候選當成已存在；server 以最小 bundles 設定或逐一移除 bundle 選填欄位（version、bundles 中其他 bundle、from_pack、description、skills、pins、未知欄位）都 exit 0 且無 traceback，只有找不到 packs 設定檔（一般 bundle 需要）或移除整個 bundles（bundle 不存在）時依文件 exit 2
+- [AC-mcp-server-67] `tests/test_agent_mcp.py::AgentMcpTests::test_ac_mcp_server_67_atomic_write_never_leaks_temp_files` 原子寫入的暫存檔以 mkstemp 在同一目錄建立、權限 0600（寫入內容期間不會被其他使用者讀取），只在取代前才套用原檔權限（新建的設定維持 0600）；寫入、fsync、chmod、replace 任一步失敗或被 KeyboardInterrupt 中斷時都刪除暫存檔、原檔逐位元組與權限不變，清理失敗也不會遮蔽原本的錯誤；backup_configs 在複製或寫 manifest 中途失敗（含中斷）時不留下部分的備份目錄
+- [AC-mcp-server-68] `tests/test_agent_mcp.py::AgentMcpTests::test_ac_mcp_server_68_skill_names_never_escape_the_skills_root` 技能名稱會成為 `<技能根目錄>/<名稱>/`，因此只經由單一驗證函式 `config_schema.safe_skill_dirname` 接受：空字串、以 `.` 開頭（`.`、`..` 與隱藏目錄如 `.mine`）、含 `/`、`\`、`:`（磁碟代號與 NTFS 資料流）、含任何 Unicode 類別為 Cc／Cf／Cs／Co／Cn／Zl／Zp 的字元（C0 與 C1 控制字元如 U+0085、零寬與雙向格式字元、代理、私用、未指派、行／段落分隔符）、開頭或結尾為空白、以 `~` 開頭、以點結尾、NFC 正規化後不同、Windows 保留裝置名稱（以 `ntpath.isreserved` 判斷，任何大小寫、含副檔名，包含 CONIN$／CONOUT$ 與上標數字的 COM¹／LPT³ 等；沒有該函式的舊版 Python 以涵蓋相同名稱的對照表退回）與超過 128 字元的名稱都拒絕並說明原因；寫入防線另外拒絕與技能管理器在根目錄中自有項目同名（不分大小寫，由 `PackManager.OWN_ENTRIES` 即 lockfile 與備份目錄的常數推得）的名稱，assemble 在寫入任何東西前檢查全部名稱，首次安裝到空目錄時不會建立任何東西，install_native_claude 將其列入 `skipped_unsafe` 並說明與管理器自有項目衝突；一般字母、數字、中日韓文字、`-`、`_`、中間的 `.` 與中間的空白（如 `a b`）可以使用。以性質測試驗證 U+0000–U+00FF 全部與整個碼位範圍每 97 個取樣中屬於上述類別的字元，放在名稱開頭、中間、結尾都被拒絕，且在 schema、registry 讀取與寫入防線三層皆然。此驗證用在三層：(a) packs 設定技能條目的 name 與 bundle 的技能名稱（字串或 name；`id` 不是目錄名稱）於 schema 檢查時；(b) 從 registry 讀取時（resolve_bundle_skills 以警告略過不安全名稱）；(c) 寫入前的最後防線 `PackManager.skill_dir`：名稱檢查後，解析（跟隨既有符號連結）後的目錄必須是根目錄的直接子目錄，否則拒絕。install_native_claude 把不安全或解析到根目錄外（例如指向外部的符號連結）的名稱列入 `skipped_unsafe`（附原因）且不寫入、不備份，覆寫保護不依賴列出使用者技能：目的地已存在（目錄、檔案或符號連結，不論名稱，例如沒有 SKILL.md 的目錄）而 lockfile 未記錄為受管時一律略過、列入 `skipped_unmanaged`（在不分大小寫的檔案系統上 `MINE` 即使用者的 `mine`），assemble 本身亦同（記錄於 `skipped_unmanaged` 屬性，受管的技能照常更新）；以真實暫存目錄驗證整個 HOME 只新增合法技能與 lockfile，使用者的隱藏技能 `.mine` 不變；assemble 只要有一個不安全名稱就在寫入任何東西前拋出 ValueError；prune 與 clean_managed 永不刪除 lockfile 中不安全的項目；apply_update／rollback 對不安全名稱拋出 ValueError；bundle_cache_dir 對 `..`、`.`、空字串等技能 id 仍留在 bundles 目錄內

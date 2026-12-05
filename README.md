@@ -244,7 +244,7 @@ skillpack verify claim login --ac AC-login-1 --kind command \
 
 ```bash
 skillpack verify selfcheck login        # 嚴格的確定性自我檢查
-skillpack verify review login           # 一輪 Codex 審查（最多 3 輪）
+skillpack verify review login           # 一輪 Codex 審查（預設不限輪數）
 skillpack verify check login            # 依收據重新執行所有已記錄的主張與綠燈
 skillpack verify check login --sample 3 # 隨機抽 3 項重驗
 skillpack verify status                 # 每個 feature 的收據狀態
@@ -253,7 +253,8 @@ skillpack verify status                 # 每個 feature 的收據狀態
 以上指令大多支援 `--root`（專案根目錄，預設為目前的 git repo）與 `--json`。
 
 - **selfcheck** 檢查：每條 AC 都有測試、都有紅燈紀錄、沒有弱化測試、完整測試套件全數通過、設定的 lint 通過、沒有不屬於任何 spec 的「未受測變更」、沒有新增的 `TODO`／`FIXME`／`NotImplementedError` 等等。
-- **review** 以 `codex exec --sandbox read-only` 執行 Codex，Codex 不能改程式碼。審查標準是「嚴格、預設不通過」，只列真正會出錯的 blocking 問題；Codex 提出的對抗性測試會放在 `.verify/codex-proposed/<feature>/`。3 輪後仍有 blocking 問題就停下，交給你裁決。Codex 無法使用時標為 `missing`，不算通過。
+- **review** 以 `codex exec --sandbox read-only` 執行 Codex，Codex 不能改程式碼。審查標準是「嚴格、預設不通過」，只列真正會出錯的 blocking 問題；Codex 提出的對抗性測試會放在 `.verify/codex-proposed/<feature>/`。預設不限審查輪數：有 blocking 就修正後重新送審，自動審查到通過為止，不需要人工裁決（【使用者】2026-12-01 變更）。若想設上限，在 `.verify/config.yaml` 設定 `codex: {max_rounds: <正整數>}`；用完仍有 blocking 時才需要你在自己的終端機執行 `skillpack verify grant-round <feature>` 裁決。Codex 無法使用時標為 `missing`，不算通過。
+- **只有實作錯誤才擋下**（【使用者】2026-12-01）：Codex 的每個問題都標 `kind`。`defect` 表示 Codex 確認「目前的實作」違反 AC、會崩潰或損壞資料，會擋下審查；`test-gap` 表示 Codex 檢查過目前行為正確、只是測試抓不到某種錯誤實作，只會記錄在審查收據並在 `verify status` 顯示「測試可加強 N 項，不阻擋」。沒有標 kind 或無法辨識時一律當成 `defect`。測試強度仍由突變分數門檻機械把關。想恢復舊行為（test-gap 也擋下），在 `.verify/config.yaml` 設定 `codex: {block_on_test_gaps: true}`。
 
 ### 三層阻擋
 

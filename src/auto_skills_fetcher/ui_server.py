@@ -209,10 +209,14 @@ class Console:
 
     def take_plan(self, plan_id: Any, kind: str) -> dict[str, Any]:
         with self.plan_lock:
-            plan = self.plans.get(str(plan_id or ""))
-            if plan is None or plan["kind"] != kind or time.time() - plan["created"] > PLAN_TTL_SECONDS:
+            pid = str(plan_id or "")
+            plan = self.plans.get(pid)
+            if plan is not None and time.time() - plan["created"] > PLAN_TTL_SECONDS:
+                del self.plans[pid]  # expired: purge on access
+                plan = None
+            if plan is None or plan["kind"] != kind:
                 raise ApiError(404, "plan 不存在或已過期，請重新預覽")
-            del self.plans[str(plan_id)]
+            del self.plans[pid]
         return plan["data"]
 
     # ------------------------------------------------------------------ catalog
@@ -419,6 +423,8 @@ class Console:
                 "name": name,
                 "description": str(bundle.get("description") or ""),
                 "from_pack": bundle.get("from_pack") or None,
+                # Builtin bundles are served by a module (tools only, no skills) and are not editable.
+                "builtin": str(bundle.get("builtin")) if bundle.get("builtin") else None,
                 "skills": skills,
                 "token_estimate": sum(tokens.values()),
                 "collisions": [dataclasses.asdict(c) for c in collisions],
@@ -464,6 +470,35 @@ class Console:
                 b.pop("pins")
         bundles[name] = b
 
+    def _suspicious(self, bundle: dict[str, Any], names: list[str]) -> list[dict[str, str]]:
+        """Skills (by name) whose served registry row comes from a repo the trend radar labeled
+        ``suspicious``. The served row is decided by resolving the edited ``bundle`` exactly as
+        the MCP server does (pins first, otherwise the highest-scoring row that passed the scan)."""
+        con = self._ro()
+        if con is None:
+            return []
+        try:
+            # The radar can create the database before any sync, so `skills` may be missing.
+            if not names or not self._has_table(con, "trend_scores") or not self._has_table(con, "skills"):
+                return []
+            wanted = set(names)
+            out = []
+            for served in resolve_bundle_skills(bundle, self.load_packs(), self.db):
+                if served.name not in wanted:
+                    continue
+                row = con.execute("SELECT repo FROM skills WHERE skill_id = ?", (served.skill_id,)).fetchone()
+                trend = con.execute("SELECT labels_json, reason FROM trend_scores WHERE repo = ?",
+                                    (row["repo"],)).fetchone()
+                try:
+                    labels = json.loads(trend["labels_json"]) if trend is not None else []
+                except ValueError:
+                    labels = []
+                if "suspicious" in labels:
+                    out.append({"skill": served.name, "repo": row["repo"], "reason": trend["reason"]})
+            return out
+        finally:
+            con.close()
+
     def bundle_plan(self, body: dict[str, Any]) -> dict[str, Any]:
         name = str(body.get("name") or "").strip()
         if not BUNDLE_NAME_RE.match(name):
@@ -482,10 +517,19 @@ class Console:
             path = self.bundles_read_path()
             before = path.read_text(encoding="utf-8") if path.is_file() else ""
             doc = self.load_bundles()
+            existing = doc["bundles"].get(name)
+            if isinstance(existing, dict) and existing.get("builtin"):
+                raise ApiError(400, f"「{name}」是內建 bundle（由模組提供工具，不含 skill），無法編輯")
+            current = set(self._names(existing, self.load_packs())) if isinstance(existing, dict) else set()
             self._edit_bundle(doc, name, skills, description)
             after = _dump_yaml(doc)
+        # Skills newly added from a repo the trend radar flagged need an explicit acknowledgement.
+        suspicious = self._suspicious(doc["bundles"][name], [s for s in skills if s not in current])
+        if suspicious and body.get("acknowledge_suspicious") is not True:
+            lines = [f"⚠️ 此 repo 被標為可疑：{s['reason']}（{s['repo']} 的 {s['skill']}）" for s in suspicious]
+            raise ApiError(400, "\n".join(lines) + "\n請明確勾選確認後再預覽。")
         pid = self.new_plan("bundle", {"name": name, "skills": skills, "description": description, "etag": etag})
-        return {"plan_id": pid, "diff": _unified(before, after, "bundles.yaml")}
+        return {"plan_id": pid, "diff": _unified(before, after, "bundles.yaml"), "suspicious": suspicious}
 
     def bundle_apply(self, body: dict[str, Any]) -> dict[str, Any]:
         plan = self.take_plan(body.get("plan_id"), "bundle")
@@ -727,6 +771,11 @@ class Console:
         return await self._with_session(bundle, fn)
 
     async def inspect_call(self, bundle: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        # Builtin bundles (e.g. verify) expose tools that write into the server's working directory
+        # (specs, claims, test runs); the Inspector only offers read-only calls, so refuse them.
+        if agent_mcp.builtin_module(bundle, self.bundles_read_path()):
+            raise ApiError(400, f"「{bundle}」是內建 bundle，它的工具會寫入專案；Inspector 只能列出，不能試呼叫")
+
         async def fn(session: Any) -> dict[str, Any]:
             result = await session.call_tool(tool, args)
             return {"result": result.model_dump(mode="json", by_alias=True, exclude_none=True)}
@@ -838,6 +887,9 @@ class Console:
         if p.is_absolute() or ".." in p.parts:
             raise ApiError(400, "路徑不在 .verify/logs/ 之下")
         logs = (root / ".verify" / "logs").resolve()
+        if not logs.is_relative_to(root.resolve()):
+            # .verify or .verify/logs is a symlink to somewhere outside the project.
+            raise ApiError(400, "路徑不在 .verify/logs/ 之下")
         parts = p.parts
         if parts[:2] == (".verify", "logs"):
             p = Path(*parts[2:]) if len(parts) > 2 else Path()
@@ -1283,7 +1335,9 @@ def serve(
 
     token = secrets.token_urlsafe(24)
     app = create_app(token=token, db=db, packs_cfg=packs_cfg, sources_cfg=sources_cfg)
-    shown_host = "127.0.0.1" if host in {"0.0.0.0", ""} else host
+    shown_host = "127.0.0.1" if host in {"0.0.0.0", "", "::"} else host
+    if ":" in shown_host:
+        shown_host = f"[{shown_host}]"  # IPv6 literal in a URL
     url = f"http://{shown_host}:{port}/?t={token}"
     if host not in {"127.0.0.1", "localhost", "::1"}:
         print(f"警告：控制台綁定在 {host}，區網中的其他裝置也能連線（仍需 token）。", file=sys.stderr)

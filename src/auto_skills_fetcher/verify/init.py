@@ -21,13 +21,16 @@ import yaml
 
 from .. import paths
 from . import gates
-from .config import classify, load_config
+from .config import classify, load_config, source_lines
 from .hashing import _git_files
 from .snapshot import git_env
+from .spec import _parse_spec, legacy_target, legacy_token, LegacyTarget
 
-VERIFY_GITIGNORE = "logs/\nworktrees/\njunit.xml\nstate.json\n"
+# codex-proposed/: Codex review proposals; adopted tests are moved into tests/.
+VERIFY_GITIGNORE = "logs/\nworktrees/\njunit.xml\nstate.json\ncodex-proposed/\n"
+# Newline-safe (used with fullmatch): file names may contain \n (AC-127).
 _TEST_FILE_RE = re.compile(
-    r"(^test_.*\.py$|.*_test\.py$|.*_test\.go$|.*\.(test|spec)\.[cm]?[jt]sx?$)"
+    r"test_[\s\S]*\.py|[\s\S]*_test\.py|[\s\S]*_test\.go|[\s\S]*\.(?:test|spec)\.[cm]?[jt]sx?"
 )
 
 
@@ -38,14 +41,15 @@ class InitError(RuntimeError):
 
 
 def git_toplevel(path: Path) -> Path | None:
+    from .snapshot import git_run
+
     try:
-        cp = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=path, env=git_env(),
-                            capture_output=True, text=True)
+        code, out, _err = git_run(path, "rev-parse", "--show-toplevel")
     except OSError:
         return None
-    if cp.returncode != 0 or not cp.stdout.strip():
+    if code != 0 or not out.strip():
         return None
-    return Path(cp.stdout.strip()).resolve()
+    return Path(out.rstrip("\n")).resolve()
 
 
 def _config_yaml(root: Path) -> str:
@@ -58,8 +62,10 @@ def _config_yaml(root: Path) -> str:
         "impl_globs": cfg["impl_globs"],
         "ignore": cfg["ignore"],
         "lint_commands": cfg["lint_commands"],
-        "mutation": {"threshold": cfg["mutation_threshold"]},
-        "codex": {"model": cfg["codex_model"]},
+        "mutation": {"threshold": cfg["mutation_threshold"], "max_mutants": cfg["mutation_max_mutants"]},
+        "codex": {"model": cfg["codex_model"], "max_rounds": cfg["review_max_rounds"],
+                  "block_on_test_gaps": cfg["review_block_on_test_gaps"],
+                  "block_on_hardening": cfg["review_block_on_hardening"]},
     }
     head = "# skillpack verify 設定（自動偵測，可自行修改；此檔列在 CODEOWNERS 中）\n"
     if not cfg["test_command"]:
@@ -71,8 +77,21 @@ def legacy_test_files(root: Path) -> list[str]:
     cfg = load_config(root)
     return sorted(
         f for f in _git_files(root)
-        if classify(f, cfg) == "test" and _TEST_FILE_RE.match(Path(f).name)
+        if classify(f, cfg) == "test" and _TEST_FILE_RE.fullmatch(Path(f).name)
     )
+
+
+def legacy_spec_round_trips(files: list[str]) -> bool:
+    """True when the generated legacy spec parses back to exactly these test
+    files, in order, each as a whole-file legacy AC (AC-130)."""
+    try:
+        spec = _parse_spec(Path("specs/legacy.md"), _legacy_spec(files))
+    except ValueError:
+        return False
+    return (spec.feature == "legacy" and spec.paths == [] and spec.title == "legacy"
+            and [a.id for a in spec.acs] == [f"AC-legacy-{i}" for i in range(1, len(files) + 1)]
+            and all(a.legacy for a in spec.acs)
+            and [legacy_target(a) for a in spec.acs] == [LegacyTarget(f) for f in files])
 
 
 def _legacy_spec(files: list[str]) -> str:
@@ -84,10 +103,12 @@ def _legacy_spec(files: list[str]) -> str:
         "# legacy",
         "",
         "既有測試匯入為 legacy AC：不要求紅燈紀錄，改以突變測試證明測試有效。",
-        "需要時把對應的實作路徑填進 `paths`。",
+        "`paths: []` 表示這是基準（baseline）：狀態中顯示「基準（不阻擋）」，不會在",
+        "agent 收尾、pre-commit、CI 阻擋。要納入阻擋，請另建 feature spec 並填 `paths`；",
+        "AC 可用 `tests/x.py::Class::test_name` 或 `tests/x.py::test_name` 對應單一測試。",
         "",
     ]
-    lines += [f"- [AC-legacy-{i}] `{f}` 既有測試全數通過 (legacy)" for i, f in enumerate(files, start=1)]
+    lines += [f"- [AC-legacy-{i}] `{legacy_token(f)}` 既有測試全數通過 (legacy)" for i, f in enumerate(files, start=1)]
     return "\n".join(lines) + "\n"
 
 
@@ -128,8 +149,8 @@ def init(root: Path, agents: list[str] | tuple[str, ...] = ("claude",)) -> dict:
         cfg_file.write_text(_config_yaml(root), encoding="utf-8")
         created.append(str(cfg_file.relative_to(root)))
     gi = vdir / ".gitignore"
-    have = gi.read_text(encoding="utf-8").splitlines() if gi.is_file() else []
-    missing = [ln for ln in VERIFY_GITIGNORE.splitlines() if ln not in have]
+    have = source_lines(gi.read_text(encoding="utf-8")) if gi.is_file() else []
+    missing = [ln for ln in source_lines(VERIFY_GITIGNORE) if ln not in have]
     if missing:
         gi.write_text("\n".join([*have, *missing]).strip("\n") + "\n", encoding="utf-8")
         created.append(str(gi.relative_to(root)))
@@ -139,6 +160,8 @@ def init(root: Path, agents: list[str] | tuple[str, ...] = ("claude",)) -> dict:
     legacy = specs / "legacy.md"
     tests = legacy_test_files(root)
     if tests and not legacy.exists():
+        if not legacy_spec_round_trips(tests):  # never write a spec that reads back differently
+            raise ValueError("specs/legacy.md 無法原樣表示這些測試檔名，未寫入")
         legacy.write_text(_legacy_spec(tests), encoding="utf-8")
         created.append(str(legacy.relative_to(root)))
     installed = gates.install(root, agents)

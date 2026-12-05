@@ -6,14 +6,15 @@ resources. stdout is reserved for the MCP protocol; all logs go to stderr.
 from __future__ import annotations
 
 import argparse
+import os
 import sqlite3
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import yaml
-
+from .config_schema import load_yaml_file, safe_skill_dirname, validate_bundle, validate_bundles_doc, validate_packs_config
 from .pack_manager import bundle_cache_dir, resolve_pack_skills
 from .paths import default_bundles_cfg, default_db
 
@@ -43,9 +44,11 @@ class BundleSkill:
     pending_update: bool = False
 
 
-def load_yaml(path: Path) -> dict[str, Any]:
-    with open(path, encoding="utf-8") as fh:
-        return yaml.safe_load(fh) or {}
+def load_yaml(path: Path) -> Any:
+    """Parsed YAML. Only an empty document (or null) means an empty mapping; any other value is
+    returned as-is so callers reject wrong structures instead of treating them as empty."""
+    doc = load_yaml_file(path)
+    return {} if doc is None else doc
 
 
 # Bundles implemented by a builtin module (see agent_mcp.BUILTIN_MODULES); they serve no
@@ -60,7 +63,13 @@ def is_builtin(bundle: Any) -> bool:
 
 
 def load_bundles(path: Path) -> dict[str, dict]:
-    bundles = dict(load_yaml(Path(path)).get("bundles") or {})
+    """Bundles of a bundles config plus the builtin ones. Only the top level is validated here
+    (``main`` then checks every entry), so an unknown bundle can still list the others."""
+    doc = load_yaml(Path(path))  # ConfigReadError already names the file
+    try:
+        bundles = dict(validate_bundles_doc(doc))
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
     for name, entry in BUILTIN_BUNDLES.items():
         bundles.setdefault(name, dict(entry))
     return bundles
@@ -99,7 +108,9 @@ def resolve_bundle_skills(bundle: dict, packs_cfg: dict, db_path: Path) -> list[
         return []
     pins = {str(k): str(v) for k, v in (bundle.get("pins") or {}).items() if v}
     out: list[BundleSkill] = []
-    con = sqlite3.connect(f"file:{Path(db_path)}?mode=ro", uri=True)
+    # Equivalent mutant: this Python's sqlite3 is built with SQLITE_USE_URI, so a "file:" name is
+    # parsed as a URI (mode=ro) even with uri=False; the flag only documents intent.
+    con = sqlite3.connect(f"file:{Path(db_path)}?mode=ro", uri=True)  # verify: no-mutate
     try:
         has_tree = "tree_hash" in _columns(con, "skills")
         pending_names: set[str] = set()
@@ -109,6 +120,11 @@ def resolve_bundle_skills(bundle: dict, packs_cfg: dict, db_path: Path) -> list[
             }
         tree_col = "tree_hash" if has_tree else "''"
         for name in bundle_skill_names(bundle, packs_cfg):
+            try:
+                safe_skill_dirname(name)  # names become directory names on native install
+            except ValueError as exc:
+                _log(f"warning: {exc}; skipped")
+                continue
             rows = con.execute(
                 f"SELECT skill_id, name, description, raw_content, {tree_col} FROM skills"
                 " WHERE name = ? AND security_passed = 1 ORDER BY score_total DESC",
@@ -170,17 +186,30 @@ def read_skill_file_impl(skills: list[BundleSkill], name: str, path: str) -> str
     if skill is None:
         return f"Error: skill '{name}' not found in this bundle"
     rel = Path(path)
-    if not path or rel.is_absolute() or ".." in rel.parts:
+    if not path or "\0" in path or rel.is_absolute() or ".." in rel.parts:
         return "Error: path must be relative to the skill bundle and must not contain '..'"
-    base = skill.files_dir.resolve()
-    target = (base / rel).resolve()
-    if not target.is_relative_to(base) or target == base:
-        return "Error: path escapes the skill bundle"
-    if not target.is_file():
-        return f"Error: file '{path}' not found for skill '{name}'"
-    data = target.read_bytes()
-    if len(data) > MAX_FILE_BYTES:
-        return f"Error: file '{path}' too large ({len(data)} bytes)"
+    # Resolution, type check, size check and read all touch the file system: any of them may
+    # fail (permissions, symlink loops, I/O errors), so all of them are guarded together.
+    try:
+        base = skill.files_dir.resolve()
+        target = (base / rel).resolve()
+        if not target.is_relative_to(base) or target == base:
+            return "Error: path escapes the skill bundle"
+        # os.stat, not Path.is_file(): is_file() swallows e.g. PermissionError and says "not found".
+        try:
+            info = os.stat(target)
+        except (FileNotFoundError, NotADirectoryError):
+            return f"Error: file '{path}' not found for skill '{name}'"
+        if not stat.S_ISREG(info.st_mode):  # directories, FIFOs, devices are never opened
+            return f"Error: file '{path}' not found for skill '{name}'"
+        with open(target, "rb") as fh:
+            # Never loads a huge file into memory. Equivalent mutant: reading +2 bytes changes nothing
+            # observable (any read longer than the limit is refused the same way).
+            data = fh.read(MAX_FILE_BYTES + 1)  # verify: no-mutate
+            if len(data) > MAX_FILE_BYTES:
+                return f"Error: file '{path}' too large ({os.fstat(fh.fileno()).st_size} bytes)"
+    except (OSError, RuntimeError) as exc:  # RuntimeError: symlink loop on Python < 3.13
+        return f"Error: cannot read file '{path}': {getattr(exc, 'strerror', None) or exc}"
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
@@ -227,11 +256,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bundles-config", type=Path, default=default_bundles_cfg())
     args = parser.parse_args(argv)
 
+    # Every config (bundles top level, every bundle, packs) is validated against config_schema
+    # before any branch, the builtin one included: a wrong type in any field is an exit-2 error
+    # with a message, never a traceback or a started server (unreadable YAML: ConfigReadError).
     try:
         bundles = load_bundles(args.bundles_config)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         _log(f"error: cannot read bundles config {args.bundles_config}: {exc}")
         return 2
+    try:
+        for name, entry in bundles.items():
+            validate_bundle(name, entry)
+    except ValueError as exc:
+        _log(f"error: {exc}")
+        return 2
+    packs_cfg: Any = None
+    try:
+        packs_cfg = load_yaml(args.packs_config)
+        validate_packs_config(packs_cfg)
+    except FileNotFoundError as exc:
+        packs_missing: Exception | None = exc  # only registry bundles need the packs config
+    except (OSError, ValueError) as exc:
+        _log(f"error: cannot resolve bundle '{args.bundle}': {exc}")
+        return 2
+    else:
+        packs_missing = None
     if args.bundle not in bundles:
         _log(f"error: unknown bundle '{args.bundle}'. Available bundles: {', '.join(sorted(bundles)) or '(none)'}")
         return 2
@@ -245,11 +294,13 @@ def main(argv: list[str] | None = None) -> int:
         from .verify.mcp_verify import main as verify_main
 
         return int(verify_main([]))
+    if packs_missing is not None:
+        _log(f"error: cannot resolve bundle '{args.bundle}': {packs_missing}")
+        return 2
     if not Path(args.db).exists():
         _log(f"error: registry not found at {args.db}; run `skillpack sync` first")
         return 2
     try:
-        packs_cfg = load_yaml(args.packs_config)
         skills = resolve_bundle_skills(bundles[args.bundle], packs_cfg, args.db)
     except (OSError, KeyError, ValueError, sqlite3.Error) as exc:
         _log(f"error: cannot resolve bundle '{args.bundle}': {exc}")

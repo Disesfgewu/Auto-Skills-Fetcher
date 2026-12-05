@@ -16,6 +16,7 @@ dependencies = [
     "uvicorn",
     "anyio",
     "jsonschema",
+    "tomli>=1.1; python_version < '3.11'",
 ]
 
 [project.scripts]

@@ -36,6 +36,7 @@ ALL_SOURCES = ("topic", "keyword", "code_search", "awesome", "marketplace", "hn"
 DEFAULT_MAX_CANDIDATES = 300
 DEFAULT_LABEL_QUANTILE = 0.8
 DEFAULT_MAX_SKILLS_PER_REPO = 5
+DEFAULT_PROGRESS_EVERY = 25
 UNKNOWN_AGE_DAYS = 365
 PLIST_LABEL = "com.skillpack.trends"
 BACKTEST_K = 20
@@ -121,6 +122,8 @@ def collect_candidates(
     min_stars = int(tcfg.get("min_stars", 10))
     raw: list[src.RepoCandidate] = []
     for name in enabled:
+        if name in ALL_SOURCES:
+            log(f"[trends] source {name}: searching...")
         if name == "topic":
             got = src.topic_search(
                 http_get, budget, now=now,
@@ -257,8 +260,10 @@ def scan(
     quantile = float(tcfg.get("label_quantile", DEFAULT_LABEL_QUANTILE))
     max_skills = int(tcfg.get("max_skills_per_repo", DEFAULT_MAX_SKILLS_PER_REPO))
     max_checks = int(tcfg.get("max_skill_checks", max(top_n * 4, top_n + 10)))
+    every = max(1, int(tcfg.get("progress_every", DEFAULT_PROGRESS_EVERY)))
 
     # 1. candidates
+    log("[trends] phase 1/3: collecting candidates")
     cands = collect_candidates(http_get, budget, sources_cfg, days=days, now=now_, log=log)
     ordered = sorted(
         cands.values(),
@@ -277,7 +282,10 @@ def scan(
                 store.record_list_membership(list_repo, c.repo, now_)
 
         # 2. raw signals + snapshots (404 / moved repos are skipped, not fatal)
-        raws, skipped = src.fetch_signals_for(http_get, budget, [c.repo for c in ordered], now=now_)
+        log(f"[trends] phase 2/3: fetching signals for {len(ordered)} repo(s)")
+        raws, skipped = src.fetch_signals_for(
+            http_get, budget, [c.repo for c in ordered], now=now_, log=log, progress_every=every,
+        )
         for repo, reason in skipped:
             log(f"[trends] skip {repo}: {reason}")
         for repo, raw in raws.items():
@@ -295,7 +303,11 @@ def scan(
             cand = cands.get(repo) or _Cand(repo)
             sigs[repo] = build_signals(repo, raw, store.snapshots(repo), cand, len(store.lists_for(repo)), now_)
 
-        # 4. scores
+        # 4. scores. Deliberately over the whole candidate pool, before SKILL.md discovery
+        # (design §8.4: score, then only the top N enter the pipeline): discovery costs API calls
+        # per repo, so it runs only while walking the ranking. Every candidate came from a
+        # skills-specific source, so the pool is the comparison population for z-scores and
+        # label cut-offs; repos without SKILL.md are never labeled, stored or returned.
         sig_list = list(sigs.values())
         hots = {r: hot_score(s) for r, s in sigs.items()}
         risings = rising_scores(sig_list)
@@ -313,6 +325,8 @@ def scan(
             reg = SkillRegistry(db_path)
         results: list[TrendScore] = []
         checks = 0
+        log(f"[trends] phase 3/3: checking SKILL.md in up to {min(max_checks, len(rank))} ranked repo(s), "
+            f"keeping the top {top_n}")
         try:
             for repo in rank:
                 if len(results) >= top_n or checks >= max_checks:
@@ -321,6 +335,9 @@ def scan(
                     log("[trends] core budget exhausted; stopping SKILL.md checks")
                     break
                 checks += 1
+                if checks % every == 0:
+                    log(f"[trends] SKILL.md check {checks}/{min(max_checks, len(rank))}: "
+                        f"{len(results)} SKILL.md repo(s) so far")
                 if crawler is None:
                     from ..crawler import GitHubCrawler
 

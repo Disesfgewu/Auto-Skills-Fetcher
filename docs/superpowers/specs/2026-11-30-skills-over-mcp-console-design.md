@@ -207,7 +207,7 @@ foo / login   ✅ 已驗證   8 項主張全部由系統在乾淨環境重現 ·
   - **審查**：程式是否真的達成每條 AC、有沒有規格沒寫到的錯誤路徑、安全問題、測試是否只是在測 mock 而非真實行為。每項標 `blocking`／`non-blocking`，附檔案行號與理由。
   - **第三方測試**：Codex 針對每條 AC 提出對抗性測試案例（邊界值、錯誤輸入、併發等），寫成建議測試檔放進 `.verify/codex-proposed/`；主 agent 必須把它們加入測試套件並跑過，或逐條附理由說明為何不適用（理由由 Codex 下一輪複審判定是否接受）。
 - 審查提示詞要求「嚴格、預設不通過、找不到證據就判 blocking」，並禁止客套與小毛病，只列真正會出錯的問題。
-- 主 agent 修正後重新送審，審查紀錄附在收據雜湊鏈中。最多 3 輪；第 3 輪仍有 blocking 就停下，在控制台列出雙方論點，由使用者裁決。
+- 主 agent 修正後重新送審，審查紀錄附在收據雜湊鏈中。【使用者】2026-12-01 變更：預設不限審查輪數，Codex 自動審查到通過為止，不設人工裁決關卡。只有在 `.verify/config.yaml` 設定 `codex.max_rounds`（正整數）時才有上限；用完仍有 blocking 才停下，列出雙方論點，由使用者以 `skillpack verify grant-round <feature>` 裁決（原設計：最多 3 輪後由使用者裁決）。
 - Codex 不可用（未安裝、未登入、額度用完）時：收據標 `review-missing`，**不算綠**，不會自動降級成跳過。
 
 **三層阻擋**
@@ -221,6 +221,8 @@ foo / login   ✅ 已驗證   8 項主張全部由系統在乾淨環境重現 ·
   - 把這個 check 設成 branch protection 的必要檢查，需要動 GitHub 設定；`verify init` 會顯示要執行的 `gh api` 指令，經使用者確認後才執行。
   - Codex 審查在本機執行（CI 不需要 Codex 金鑰），CI 只驗證審查紀錄是否存在、是否對應目前的 commit。
 - 所有攔截都附一行原因與缺口清單，避免 agent 卡死；同一缺口連續被擋 3 次，停下請使用者決定。
+
+- **Codex 審查只因實作錯誤擋下**（【使用者】2026-12-01）：每個問題標 `kind`：`defect`（Codex 確認目前實作違反 AC／崩潰／損壞資料）才擋下；`test-gap`（目前行為已確認正確，只是測試可以更嚴格）記錄在審查收據的 `non_blocking`，`verify status` 顯示「測試可加強 N 項，不阻擋」，永不阻擋 gate。缺少或無法辨識的 kind 當成 `defect`。`codex.block_on_test_gaps: true` 恢復舊行為。測試強度仍由突變分數門檻把關。Stop hook 的訊息精簡為每個 feature 一行（例如 `verify-engine：Codex 審查擋下 3 項；需重跑：綠燈、突變、自我檢查`），逐條 AC 只在 `verify status` 列出。
 
 ### 5.6 控制台前端
 

@@ -170,6 +170,16 @@ class ReviewTests(unittest.TestCase):
         r = review.run_codex_review(self.root, self.spec, runner=FakeCodex(payload), round_no=1)
         self.assertEqual(r["verdict"], "blocked")
 
+    def test_ac_verify_engine_85_malformed_blocking_is_kept_and_blocks(self) -> None:
+        for blocking in (["bug in x"], "bug in x", [{"issue": "a"}, 42]):
+            with self.subTest(blocking=blocking):
+                payload = {"verdict": "pass", "blocking": blocking, "non_blocking": [],
+                           "proposed_tests": [], "disputes_resolved": []}
+                r = review.run_codex_review(self.root, self.spec, runner=FakeCodex(payload), round_no=1)
+                self.assertEqual(r["verdict"], "blocked")
+                self.assertTrue(r["blocking"])
+                self.assertTrue(all(b["issue"] for b in r["blocking"]), r["blocking"])
+
     def test_prompt_contains_strict_rules_and_all_acs(self) -> None:
         spec_text = self.spec.file.read_text(encoding="utf-8")
         prompt = review.build_prompt(

@@ -61,16 +61,36 @@ class DeltaTests(unittest.TestCase):
         # Works for other fields.
         snaps = [_snap(8, 0, forks=2), _snap(0, 0, forks=12)]
         self.assertAlmostEqual(sig.delta(snaps, "forks", 8, now=NOW), 10.0)
+        # Codex review r3: no observation after the window start -> unknown, not "no growth".
+        self.assertIsNone(sig.delta([_snap(8, 100)], "stars", 7, now=NOW))
+        self.assertIsNone(sig.delta([_snap(20, 50), _snap(8, 100)], "stars", 7, now=NOW))
+        self.assertIsNone(sig.delta([_snap(7, 100)], "stars", 7, now=NOW))
 
     def test_fork_window_counts(self):
         ats = [NOW - timedelta(days=d) for d in (0.5, 3, 6.9, 8, 20, 29.9, 31, 400)]
         self.assertEqual(sig.fork_window_counts(ats, NOW), {"d7": 3, "d30": 6})
         self.assertEqual(sig.fork_window_counts([], NOW), {"d7": 0, "d30": 0})
+        # windows are inclusive: exactly 7 / 30 days old still counts; a fork "from the future"
+        # (clock skew) counts as brand new
+        edge = [NOW - timedelta(days=7), NOW - timedelta(days=30), NOW + timedelta(hours=1),
+                NOW - timedelta(days=7, seconds=1), NOW - timedelta(days=30, seconds=1)]
+        self.assertEqual(sig.fork_window_counts(edge, NOW), {"d7": 2, "d30": 4})
 
     def test_estimate_star_delta(self):
         self.assertAlmostEqual(sig.estimate_star_delta(5, 1000, 100), 50.0)
         # No forks: ratio uses max(forks, 1), never divides by zero.
         self.assertAlmostEqual(sig.estimate_star_delta(0, 1000, 0), 0.0)
+
+    def test_estimate_star_delta_never_exceeds_total_stars(self):
+        # Live scan: mocasus/unprompted had 462 stars, forks_count=2 (lagging) but 3 forks listed
+        # in the last 7 days, so 3 * 462/2 = 693 > 462 total stars. A repo cannot gain more stars
+        # than it has; same for nexu-io/opengame (+4009.6 estimated vs 4003 stars).
+        self.assertAlmostEqual(sig.estimate_star_delta(3, 462, 2), 462.0)
+        self.assertAlmostEqual(sig.estimate_star_delta(607, 4003, 606), 4003.0)
+        # zero forks counts as one fork: 1 new fork x 1000 stars, exactly at the cap
+        self.assertAlmostEqual(sig.estimate_star_delta(1, 1000, 0), 1000.0)
+        self.assertAlmostEqual(sig.estimate_star_delta(1, 1000, 1), 1000.0)
+        self.assertAlmostEqual(sig.estimate_star_delta(5, 0, 0), 0.0)
 
 
 class ScoringTests(unittest.TestCase):
@@ -117,6 +137,9 @@ class ScoringTests(unittest.TestCase):
     def test_single_sample_no_division_by_zero(self):
         scores = sig.rising_scores([_signals("only/one")])
         self.assertEqual(scores, {"only/one": 0.0})
+        # Floating-point noise is not variance: 0.1 + 0.2 vs 0.3 stars must not become z = +-1.
+        noisy = [_signals("f/a", stars_d7=0.1 + 0.2, stars_d30=30.0), _signals("f/b", stars_d7=0.3, stars_d30=30.0)]
+        self.assertEqual(sig.rising_scores(noisy), {"f/a": 0.0, "f/b": 0.0})
         self.assertEqual(sig.rising_scores([]), {})
 
     def test_suspicious_star_burst_without_activity(self):
@@ -128,6 +151,9 @@ class ScoringTests(unittest.TestCase):
         # Normal activity -> not suspicious.
         ok = _signals("x/ok", stars_d7=500.0, forks_d7=3, commits_4w=0)
         self.assertIsNone(sig.suspicious(ok, {}))
+        # the burst threshold is "more than 200"
+        self.assertIsNone(sig.suspicious(_signals("x/200", stars_d7=200.0, forks_d7=0, commits_4w=0), {}))
+        self.assertIn("+201 stars", sig.suspicious(_signals("x/201", stars_d7=201.0, forks_d7=0, commits_4w=0), {}) or "")
 
     def test_suspicious_ratio_above_cohort_p99(self):
         pool = [_signals(f"p/{i}", stars=1000 + i, forks=100) for i in range(100)]
@@ -135,6 +161,15 @@ class ScoringTests(unittest.TestCase):
         ratios = sig.cohort_ratios(pool + [weird])
         self.assertIn("可疑", sig.suspicious(weird, ratios) or "")
         self.assertIsNone(sig.suspicious(pool[50], ratios))
+        # Strictly above p99: with 20 equal ratios p99 is that ratio and nobody is flagged.
+        flat = [_signals(f"f/{i}", stars=1000, forks=100) for i in range(20)]
+        self.assertIsNone(sig.suspicious(flat[0], sig.cohort_ratios(flat)))
+        # Fewer than 20 samples: no percentile check at all, however extreme the ratio.
+        few = [_signals(f"q/{i}", stars=1000, forks=100) for i in range(18)] + [weird]
+        self.assertIsNone(sig.suspicious(weird, sig.cohort_ratios(few)))
+        # A cohort under 5 repos uses the global pool: the lone new repo is compared with all.
+        lone = _signals("n/ew", age_days=10, stars=50_000, forks=10)
+        self.assertIn("可疑", sig.suspicious(lone, sig.cohort_ratios(pool + [lone])) or "")
 
     def test_reason_marks_estimated(self):
         s = _signals(
@@ -157,6 +192,14 @@ class ScoringTests(unittest.TestCase):
         self.assertTrue(score.evidence["estimated"])
         self.assertEqual(score.evidence["url"], "https://github.com/e/st")
         self.assertEqual(score.scanned_at, NOW)
+        # Cut-offs are inclusive; no 30-day multiple without 30-day stars; the most recently
+        # updated skill is named.
+        s3 = _signals("e/dge", age_days=40, stars_d7=10.0, stars_d30=0.0,
+                      skill_last_commit_days={"a/SKILL.md": 9, "b/SKILL.md": 2, "c/SKILL.md": 30})
+        score3 = sig.label_and_explain(s3, hot=5.0, rising=1.0, hot_cut=5.0, rising_cut=1.0, now=NOW)
+        self.assertEqual(score3.labels, ["hot", "rising"])
+        self.assertNotIn("倍", score3.reason)
+        self.assertIn("最近更新的 skill：b/SKILL.md（2 天前）", score3.reason)
 
         # Not estimated -> no 估計 marker; old repo never labelled rising.
         s2 = _signals("o/ld", age_days=900, stars_d7=420.0, stars_d30=1000.0)
@@ -170,8 +213,8 @@ class ScoringTests(unittest.TestCase):
         score = sig.label_and_explain(s, hot=9.0, rising=2.0, hot_cut=5.0, rising_cut=1.0, now=NOW)
         self.assertIn("suspicious", score.labels)
         self.assertIn("可疑", score.reason)
-        self.assertLess(score.hot, 9.0)
-        self.assertLess(score.rising, 2.0)
+        self.assertEqual(score.hot, 4.5)  # halved
+        self.assertEqual(score.rising, 1.0)  # minus 1
 
 
 
@@ -186,6 +229,13 @@ class ColdStartTests(unittest.TestCase):
         # Mature repos keep the 30-day window.
         m = _signals("m/ature", age_days=400, stars_d7=70.0, stars_d30=90.0)
         self.assertAlmostEqual(sig.acceleration(m), (70 / 7) / (90 / 30), places=4)
+        # Younger than 7 days: both windows are the age, so steady growth is 1.0x.
+        y5 = _signals("y/5", age_days=5, stars_d7=50.0, stars_d30=50.0)
+        self.assertAlmostEqual(sig.acceleration(y5), 1.0, places=9)
+        # The 30-day rate is floored at 0.1 stars/day: 1 star/day over (0.3 / 30) -> 10x, not 100x.
+        flat = _signals("f/lat", age_days=400, stars_d7=7.0, stars_d30=0.3)
+        self.assertAlmostEqual(sig.acceleration(flat), 10.0, places=9)
+        self.assertAlmostEqual(sig.acceleration(_signals("f/z", age_days=400, stars_d7=7.0, stars_d30=0.0)), 10.0)
 
     def test_cold_start_reason_has_no_multiple(self):
         s = _signals("c/old", age_days=10, stars=606, forks=60, stars_d7=500.0, stars_d30=500.0,
@@ -200,6 +250,9 @@ class ColdStartTests(unittest.TestCase):
         s2 = _signals("w/arm", age_days=10, stars_d7=500.0, stars_d30=500.0, stars_estimated=False)
         score2 = sig.label_and_explain(s2, hot=9.0, rising=2.0, hot_cut=5.0, rising_cut=1.0, now=NOW)
         self.assertNotIn("尚無法計算加速度", score2.reason)
+        # Cold start means younger than 14 days.
+        self.assertTrue(sig.is_cold_start(_signals("c/13", age_days=13, stars_estimated=True)))
+        self.assertFalse(sig.is_cold_start(_signals("c/14", age_days=14, stars_estimated=True)))
 
     def test_cold_start_rising_ignores_acceleration(self):
         base = [
@@ -212,8 +265,43 @@ class ColdStartTests(unittest.TestCase):
         rb = sig.rising_scores(base + [cold_b])
         # stars_d30 (hence acceleration) must not move the cold-start repo's rising score.
         self.assertAlmostEqual(ra["c/a"], rb["c/a"])
+        # Nor the warm repos' scores: cold repos are left out of the acceleration statistics.
+        for r in ra:
+            self.assertAlmostEqual(ra[r], rb[r], places=12, msg=r)
         # And a strong cold-start repo still ranks at the top of its cohort.
         self.assertEqual(max(ra, key=ra.get), "c/a")
+
+        # Codex r7: the cold-start term is the age-normalized rate stars_d7 / max(min(age, 7), 1).
+        # Equal 7-day increments at ages 0, 1, 3, 7, 9 must give exact, age-dependent scores.
+        import math
+        import statistics
+
+        inc = 70.0
+        ages = {"c/0": 0, "c/1": 1, "c/3": 3, "c/7": 7, "c/9": 9}
+        colds = [_signals(r, age_days=a, stars_d7=inc, stars_d30=inc, stars_estimated=True)
+                 for r, a in ages.items()]
+        zero = _signals("w/zero", age_days=25, stars_d7=0.0, stars_d30=30.0)  # acceleration 0
+        everyone = base + [zero] + colds  # 11 repos, all <= 30 days: one "new" cohort with its own stats
+        scores = sig.rising_scores(everyone)
+        f0 = {s.repo: math.log1p(s.stars_d7) for s in everyone}
+        f2 = {s.repo: math.log1p(s.stars_d7 / max(min(s.age_days, 7), 1)) for s in everyone}
+        warm = base + [zero]
+        f1 = {s.repo: math.log(max((s.stars_d7 / min(s.age_days, 7)) / max(s.stars_d30 / min(s.age_days, 30), 0.1),
+                                   0.01)) for s in warm}
+
+        def z(values: dict, r: str) -> float:
+            return (values[r] - statistics.fmean(values.values())) / statistics.pstdev(values.values())
+
+        for r in ages:
+            self.assertAlmostEqual(scores[r], z(f0, r) + z(f2, r), places=9, msg=r)
+        for s in warm:
+            self.assertAlmostEqual(scores[s.repo], z(f0, s.repo) + z(f1, s.repo), places=9, msg=s.repo)
+        # rate per day: 70 (ages 0 and 1), 70/3, 10 (7 and 9: window capped at 7 days)
+        self.assertAlmostEqual(scores["c/0"], scores["c/1"], places=12)
+        self.assertAlmostEqual(scores["c/7"], scores["c/9"], places=12)
+        self.assertGreater(scores["c/1"] - scores["c/3"], 0.5)
+        self.assertGreater(scores["c/3"] - scores["c/7"], 0.5)
+        self.assertEqual(sorted(ages, key=lambda r: (-scores[r], r)), ["c/0", "c/1", "c/3", "c/7", "c/9"])
 
     def test_truncated_forks_shows_lower_bound(self):
         s = _signals("v/iral", age_days=5, stars=606, forks=1000, stars_d7=1000.0, stars_d30=1000.0,
@@ -273,6 +361,9 @@ class StoreTests(unittest.TestCase):
         self.assertEqual([s.repo for s in store.top("rising", 10)], ["b/b", "c/c"])
         self.assertEqual([s.repo for s in store.top("new", 10)], ["b/b"])
         self.assertEqual(len(store.top(None, 1)), 1)
+        # Codex review r1: a zero/negative limit returned one row
+        self.assertEqual(store.top(None, 0), [])
+        self.assertEqual(store.top("rising", -1), [])
         got = store.top("new", 1)[0]
         self.assertEqual(got.evidence, {"n": 1})
         self.assertEqual(got.labels, ["rising", "new"])
@@ -284,6 +375,8 @@ class StoreTests(unittest.TestCase):
         store.record_list_membership("awesome/a", "o/r", NOW)
         store.record_list_membership("awesome/a", "o/r", d1)
         store.record_list_membership("awesome/b", "o/r", NOW)
+        # A later write after the earlier one must not overwrite the earliest first_seen.
+        store.record_list_membership("awesome/a", "o/r", NOW + timedelta(days=5))
         self.assertEqual(store.lists_for("o/r"), [("awesome/a", d1), ("awesome/b", NOW)])
         self.assertEqual(store.lists_for("none/x"), [])
 

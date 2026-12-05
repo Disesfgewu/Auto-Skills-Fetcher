@@ -18,7 +18,8 @@ from unittest import mock
 from auto_skills_fetcher import agent_mcp, mcp_server
 from auto_skills_fetcher.verify import cli_verify, gates, mcp_verify, state
 from auto_skills_fetcher.verify.config import load_config
-from auto_skills_fetcher.verify.hashing import tree_hash
+from auto_skills_fetcher.verify.hashing import feature_hash
+from auto_skills_fetcher.verify.spec import load_specs
 from auto_skills_fetcher.verify.receipts import append_entry
 
 SPEC = """---
@@ -40,9 +41,20 @@ def _git(root: Path, *args: str) -> str:
     ).stdout
 
 
+def _test_file(root: Path) -> None:
+    """The test file the recorded cases live in: a passing case whose file
+    cannot be located is not green (AC-132)."""
+    t = root / "tests" / "test_calc.py"
+    if not t.exists():
+        t.parent.mkdir(exist_ok=True)
+        t.write_text("def test_ac_calc_1():\n    pass\n")
+
+
 def _write_green(root: Path, feature: str = "calc", ac: str = "AC-calc-1") -> None:
-    th = tree_hash(root, load_config(root))
     case = {"name": f"test_{ac.lower().replace('-', '_')}", "classname": "tests.test_calc", "status": "passed", "ac_ids": [ac]}
+    _test_file(root)
+    spec = {s.feature: s for s in load_specs(root)}[feature]
+    th = feature_hash(root, load_config(root), spec, green_cases=[case])
     common = {"snapshot": "0" * 40, "log_sha256": "0" * 64}
     append_entry(root, feature, "red", {**common, "ac_ids": [ac], "test_files_hash": "t", "impl_hash": "i",
                                        "cases": [{**case, "status": "failed"}]})
@@ -173,6 +185,137 @@ class PrecommitGateTest(_Repo):
         self.assertFalse(ok)
 
 
+TWO_ASSERTS = (
+    "from calc import add\n\n\n"
+    "def test_add():\n"
+    "    assert add(1, 1) == 2\n"
+    "    assert add(2, 2) == 4\n"
+)
+# The second assertion moved into a triple-quoted string: the diff's line
+# regex still sees one `assert` removed and one added, the AST sees one gone.
+MASKED = TWO_ASSERTS.replace(
+    "    assert add(2, 2) == 4\n", '    note = """\n    assert add(2, 2) == 4\n    """\n')
+MOVED = TWO_ASSERTS.replace("    assert add(2, 2) == 4\n", "    assert (add(2, 2) == 4)\n")
+
+
+class WeakeningAstGateTest(_Repo):
+    def setUp(self) -> None:
+        super().setUp()
+        self.test_file = self.root / "tests" / "test_calc.py"
+        self.test_file.parent.mkdir()
+        self.test_file.write_text(TWO_ASSERTS)
+        _git(self.root, "add", "-A")
+        _git(self.root, "commit", "-q", "-m", "tests")
+
+    def test_ac_verify_engine_91_precommit_counts_staged_content_by_ast(self) -> None:
+        self.test_file.write_text(MASKED)
+        _git(self.root, "add", "tests/test_calc.py")
+        # The working tree goes back to the full test: the staged blob decides.
+        self.test_file.write_text(TWO_ASSERTS)
+        ok, msg = gates.gate(self.root, "precommit")
+        self.assertFalse(ok)
+        self.assertIn("測試被弱化", msg)
+        self.assertIn("tests/test_calc.py", msg)
+        # Staged content keeps both assertions; only the working tree is weak.
+        self.test_file.write_text(MOVED)
+        _git(self.root, "add", "tests/test_calc.py")
+        self.test_file.write_text(MASKED)
+        ok, msg = gates.gate(self.root, "precommit")
+        self.assertNotIn("測試被弱化", msg)
+
+    def test_ac_verify_engine_91_ci_counts_head_against_base_by_ast(self) -> None:
+        base = _git(self.root, "rev-parse", "HEAD").strip()
+        self.test_file.write_text(MASKED)
+        _git(self.root, "commit", "-qam", "weaken")
+        self.test_file.write_text(TWO_ASSERTS)  # uncommitted: must not hide HEAD's weakening
+        with mock.patch.dict(os.environ, {"VERIFY_BASE": base, "GITHUB_BASE_REF": ""}):
+            ok, msg = gates.gate(self.root, "ci", rerun_suite=False)
+            self.assertFalse(ok)
+            self.assertIn("測試被弱化", msg)
+            self.assertIn("before 2, now 1", msg)
+        _git(self.root, "checkout", "-q", "--", "tests/test_calc.py")
+        self.test_file.write_text(MOVED)
+        _git(self.root, "commit", "-qam", "restore")
+        head = _git(self.root, "rev-parse", "HEAD").strip()
+        self.test_file.write_text(MASKED)  # weak working tree, strong HEAD
+        with mock.patch.dict(os.environ, {"VERIFY_BASE": base, "GITHUB_BASE_REF": ""}):
+            _, msg = gates.gate(self.root, "ci", rerun_suite=False)
+        self.assertNotIn("測試被弱化", msg)
+        self.assertEqual(_git(self.root, "rev-parse", "HEAD").strip(), head)
+
+
+AC_TEST = "from calc import add\n\n\ndef test_ac_calc_1():\n    assert add(1, 2) == 3\n"
+AC_TEST_V2 = AC_TEST.replace("add(1, 2) == 3", "add(2, 2) == 4")
+NO_TOKEN = AC_TEST_V2.replace("test_ac_calc_1", "test_renamed")
+
+
+class GateFeatureSelectionTest(_Repo):
+    """A test file belongs to its features by the AC ids in the version being
+    gated and in the old version, never by the working tree alone."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.test_file = self.root / "tests" / "test_calc.py"
+        self.test_file.parent.mkdir()
+        self.test_file.write_text(AC_TEST)
+        _git(self.root, "add", "-A")
+        _git(self.root, "commit", "-q", "-m", "tests")
+        self.base = _git(self.root, "rev-parse", "HEAD").strip()
+
+    def assert_gates_calc(self, mode: str) -> None:
+        with mock.patch.dict(os.environ, {"VERIFY_BASE": self.base, "GITHUB_BASE_REF": ""}):
+            ok, msg = gates.gate(self.root, mode, rerun_suite=False)
+        self.assertFalse(ok, msg)
+        # stop prints one compact line per feature (`- calc：…`), others `feature calc`.
+        self.assertIn("- calc：" if mode == "stop" else "feature calc", msg)
+
+    def test_ac_verify_engine_95_precommit_reads_staged_and_head_not_working_tree(self) -> None:
+        # Staged change keeps the token; the working tree strips it.
+        self.test_file.write_text(AC_TEST_V2)
+        _git(self.root, "add", "tests/test_calc.py")
+        self.test_file.write_text(NO_TOKEN)
+        self.assert_gates_calc("precommit")
+        # Staged change strips the token (HEAD still has it); working tree too.
+        _git(self.root, "add", "tests/test_calc.py")
+        self.assert_gates_calc("precommit")
+        # Staged deletion of the AC test file.
+        _git(self.root, "rm", "-q", "--cached", "tests/test_calc.py")
+        self.assert_gates_calc("precommit")
+
+    def test_ac_verify_engine_95_precommit_new_file_token_only_staged(self) -> None:
+        new = self.root / "tests" / "test_new.py"
+        new.write_text(AC_TEST.replace("test_ac_calc_1", "test_ac_calc_1_more"))
+        _git(self.root, "add", "tests/test_new.py")
+        new.write_text(NO_TOKEN)
+        self.assert_gates_calc("precommit")
+
+    def test_ac_verify_engine_95_ci_reads_head_and_base_not_working_tree(self) -> None:
+        self.test_file.write_text(AC_TEST_V2)
+        _git(self.root, "commit", "-qam", "change test", "--no-verify")
+        self.test_file.write_text(NO_TOKEN)  # uncommitted strip must not hide HEAD
+        self.assert_gates_calc("ci")
+        _git(self.root, "commit", "-qam", "strip token", "--no-verify")  # HEAD strips, base has it
+        self.assert_gates_calc("ci")
+        _git(self.root, "rm", "-q", "tests/test_calc.py")
+        _git(self.root, "commit", "-qm", "delete test", "--no-verify")
+        self.assert_gates_calc("ci")
+
+    def test_ac_verify_engine_95_stop_reads_head_too(self) -> None:
+        self.test_file.write_text(NO_TOKEN)
+        self.assert_gates_calc("stop")
+        self.test_file.unlink()
+        self.assert_gates_calc("stop")
+
+    def test_ac_verify_engine_95_unrelated_test_file_selects_nothing(self) -> None:
+        other = self.root / "tests" / "test_other.py"
+        other.write_text("def test_x():\n    assert 1\n")
+        _git(self.root, "add", "tests/test_other.py")
+        other.write_text(AC_TEST)  # token only in the working tree: not what is committed
+        ok, msg = gates.gate(self.root, "precommit")
+        self.assertTrue(ok, msg)
+        self.assertNotIn("feature calc", msg)
+
+
 class InstallTest(_Repo):
     def test_install_merges_settings_and_chains_existing_hook(self) -> None:
         hooks = self.root / ".git" / "hooks"
@@ -218,6 +361,21 @@ class InstallTest(_Repo):
         co = (self.root / ".github" / "CODEOWNERS").read_text()
         self.assertEqual(co.count(".verify/config.yaml"), 1)
 
+    def test_codeowners_owner_comes_from_origin_remote_not_user_name(self) -> None:
+        _git(self.root, "config", "user.name", "Some Person")
+        _git(self.root, "remote", "add", "origin", "https://github.com/OrgName/repo.git")
+        gates.install(self.root)
+        co = (self.root / ".github" / "CODEOWNERS").read_text()
+        self.assertIn("/.verify/config.yaml @OrgName", co)
+        self.assertNotIn("@SomePerson", co)
+
+    def test_codeowners_owner_from_ssh_origin(self) -> None:
+        for url, want in (("git@github.com:Ssh-Owner/repo.git", "@Ssh-Owner"),
+                          ("ssh://git@github.com/Owner2/repo", "@Owner2")):
+            with self.subTest(url=url):
+                self.assertEqual(gates._github_owner_from_url(url), want)
+        self.assertIsNone(gates._github_owner_from_url("/local/path/repo.git"))
+
     def test_installed_precommit_blocks_real_commit(self) -> None:
         gates.install(self.root)
         (self.root / "other.py").write_text("X = 3\n")
@@ -227,6 +385,184 @@ class InstallTest(_Repo):
         proc = subprocess.run(["git", "commit", "-m", "x"], cwd=self.root, env=env, capture_output=True, text=True)
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("other.py", proc.stdout + proc.stderr)
+
+
+
+LEGACY_SPEC = """---
+feature: legacy
+paths: []
+---
+- [AC-legacy-1] `tests/test_old.py` existing tests pass (legacy)
+"""
+
+
+class FeatureScopedGateTest(_Repo):
+    def test_stop_ignores_unrelated_edit_after_green(self) -> None:
+        (self.root / "calc.py").write_text("def add(a, b):\n    return b + a\n")
+        _write_green(self.root)
+        (self.root / "other.py").write_text("X = 99\n")
+        ok, msg = gates.gate(self.root, "stop")
+        self.assertTrue(ok, msg)
+
+    def test_precommit_unrelated_staged_file_does_not_stale_feature(self) -> None:
+        (self.root / "calc.py").write_text("def add(a, b):\n    return b + a\n")
+        _write_green(self.root)
+        (self.root / "other.py").write_text("X = 99\n")
+        _git(self.root, "add", "-A")
+        ok, msg = gates.gate(self.root, "precommit")
+        self.assertFalse(ok)  # other.py is an untested change
+        self.assertIn("other.py", msg)
+        self.assertNotIn("樹雜湊", msg)
+        self.assertNotIn("feature calc", msg)
+
+    def test_baseline_feature_never_gates(self) -> None:
+        (self.root / "specs" / "legacy.md").write_text(LEGACY_SPEC)
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "test_old.py").write_text("def test_x():\n    assert True\n")
+        _git(self.root, "add", "-A")
+        _git(self.root, "commit", "-q", "-m", "legacy")
+        (self.root / "tests" / "test_old.py").write_text("def test_x():\n    assert 1 == 1\n")
+        ok, msg = gates.gate(self.root, "stop")
+        self.assertTrue(ok, msg)
+        self.assertNotIn("未全綠", msg)
+        _git(self.root, "add", "-A")
+        ok, msg = gates.gate(self.root, "precommit")
+        self.assertTrue(ok, msg)
+        _git(self.root, "commit", "-q", "-m", "x", "--no-verify")
+        ok, msg = gates.gate(self.root, "ci", rerun_suite=False)
+        self.assertTrue(ok, msg)
+
+
+class WorkflowBranchTest(_Repo):
+    def test_workflow_and_protection_target_origin_default_branch(self) -> None:
+        _git(self.root, "update-ref", "refs/remotes/origin/trunk", "HEAD")
+        _git(self.root, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
+        _git(self.root, "checkout", "-q", "-b", "feat/x")
+        msgs = gates.install(self.root)
+        wf = (self.root / ".github" / "workflows" / "verify.yml").read_text()
+        self.assertIn("branches: [trunk]", wf)
+        self.assertIn("pull_request:", wf)
+        self.assertNotIn("feat/x", wf)
+        prot = [m for m in msgs if "gh api" in m][0]
+        self.assertIn("/branches/trunk/protection", prot)
+
+    def test_default_branch_falls_back_to_main(self) -> None:
+        _git(self.root, "checkout", "-q", "-b", "feat/y")
+        gates.install(self.root)
+        wf = (self.root / ".github" / "workflows" / "verify.yml").read_text()
+        self.assertIn("branches: [main]", wf)
+        self.assertNotIn("feat/y", wf)
+
+
+
+class CliFeatureFlagTest(_Repo):
+    def test_feature_flag_is_alias_of_positional(self) -> None:
+        from auto_skills_fetcher.verify import engine
+
+        with mock.patch.object(engine, "green", return_value={"ok": True}) as g:
+            self.assertEqual(cli_verify.main(["green", "--root", str(self.root), "--feature", "calc", "--no-mutation"]), 0)
+            self.assertEqual(g.call_args.args[1], "calc")
+            cli_verify.main(["green", "--root", str(self.root), "calc"])
+            self.assertEqual(g.call_args.args[1], "calc")
+        with mock.patch.object(engine, "red", return_value={"ok": True}) as r:
+            cli_verify.main(["red", "--root", str(self.root), "--feature", "calc", "AC-calc-1"])
+            self.assertEqual(r.call_args.args[1:], ("calc", ["AC-calc-1"]))
+        with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            cli_verify.main(["green", "--root", str(self.root)])
+
+
+class CliCommandsTest(_Repo):
+    def test_red_positional_feature_keeps_ac_list(self) -> None:
+        from auto_skills_fetcher.verify import engine
+
+        with mock.patch.object(engine, "red", return_value={"ok": True}) as r:
+            self.assertEqual(cli_verify.main(["red", "--root", str(self.root), "calc", "AC-calc-1"]), 0)
+            # The positional is the feature, not an extra AC id.
+            self.assertEqual(r.call_args.args[1:], ("calc", ["AC-calc-1"]))
+            cli_verify.main(["red", "--root", str(self.root), "calc"])
+            self.assertEqual(r.call_args.args[1:], ("calc", []))
+
+    def test_claim_passes_structured_claim_and_exit_code(self) -> None:
+        from auto_skills_fetcher.verify import engine
+
+        argv = ["claim", "--root", str(self.root), "calc", "--ac", "AC-calc-1", "--kind", "artifact",
+                "--spec", json.dumps({"path": "calc.py", "contains": "def add"})]
+        with mock.patch.object(engine, "submit_claim", return_value={"ok": True}) as sc, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(cli_verify.main(argv), 0)
+            self.assertEqual(sc.call_args.args[1:],
+                             ("calc", "AC-calc-1", "artifact", {"path": "calc.py", "contains": "def add"}))
+            sc.return_value = {"ok": False, "error": "x"}
+            with mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(cli_verify.main(argv), 1)
+                self.assertEqual(cli_verify.main(argv[:-1] + ["{not json"]), 2)
+
+    def test_status_exit_code_is_one_until_green(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli_verify.main(["status", "--root", str(self.root)]), 1)
+        self.assertIn("AC-calc-1", out.getvalue())
+        _write_green(self.root)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cli_verify.main(["status", "--root", str(self.root)]), 0)
+
+
+class PrecommitChainTest(_Repo):
+    def test_ac_verify_engine_86_existing_bak_chains_the_hook_just_replaced(self) -> None:
+        hooks = self.root / ".git" / "hooks"
+        hooks.mkdir(exist_ok=True)
+        marker = self.root / "ran"
+        (hooks / "pre-commit.bak").write_text(f"#!/bin/sh\necho older >> {marker}\n")
+        (hooks / "pre-commit.bak").chmod(0o755)
+        (hooks / "pre-commit").write_text(f"#!/bin/sh\necho current >> {marker}\nexit 3\n")
+        (hooks / "pre-commit").chmod(0o755)
+        gates.install(self.root)
+        gates.install(self.root)  # re-install keeps chaining the same backup
+        baks = sorted(p.name for p in hooks.glob("pre-commit.bak.*"))
+        self.assertEqual(len(baks), 1, baks)
+        proc = subprocess.run([str(hooks / "pre-commit")], cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        self.assertEqual(marker.read_text(), "current\n")
+
+
+class CliStatusJsonTest(_Repo):
+    def test_ac_verify_engine_87_status_json_exit_code_matches_text_mode(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli_verify.main(["status", "--root", str(self.root), "--json"]), 1)
+        self.assertEqual([s["feature"] for s in json.loads(out.getvalue())], ["calc"])
+        _write_green(self.root)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cli_verify.main(["status", "--root", str(self.root), "--json"]), 0)
+
+
+class CodeownersFallbackTest(_Repo):
+    def test_codeowner_falls_back_to_sanitized_user_name_then_owner_placeholder(self) -> None:
+        _git(self.root, "config", "user.name", "Jane Doe")
+        self.assertEqual(gates._fallback_codeowner(self.root), "@JaneDoe")
+        _git(self.root, "config", "user.name", "張三")
+        gates.install(self.root)
+        co = (self.root / ".github" / "CODEOWNERS").read_text()
+        self.assertIn("/.verify/config.yaml @OWNER", co)
+        self.assertIn("請把 @OWNER 改成實際的 GitHub 帳號", co)
+
+
+class GitEnvIsolationTest(_Repo):
+    def test_git_listing_ignores_inherited_git_redirect_vars(self) -> None:
+        """Hooks run with GIT_DIR / GIT_INDEX_FILE set for the outer repo; the
+        git-content hashes must read the repo at `root`, not those."""
+        from auto_skills_fetcher.verify.hashing import git_blobs_hash, git_listing
+
+        want_index = git_listing(self.root, None)
+        want_head = git_listing(self.root, "HEAD")
+        self.assertIn("calc.py", want_head)
+        bogus = Path(self._tmp.name) / "nowhere"
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(bogus / ".git"),
+                                          "GIT_INDEX_FILE": str(bogus / "index")}):
+            self.assertEqual(git_listing(self.root, None), want_index)
+            self.assertEqual(git_listing(self.root, "HEAD"), want_head)
+            h = git_blobs_hash(self.root, [("calc.py", want_head["calc.py"])])
+        self.assertEqual(h, git_blobs_hash(self.root, [("calc.py", want_head["calc.py"])]))
 
 
 class McpVerifyTest(_Repo):

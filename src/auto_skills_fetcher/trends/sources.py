@@ -11,6 +11,8 @@ servers and Cursor rules are out of scope.
 from __future__ import annotations
 
 import base64
+import html
+import http.client
 import json
 import os
 import re
@@ -22,6 +24,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable
 
+from ..crawler import is_skill_md_path
 from .budget import Budget
 
 GITHUB_API = "https://api.github.com"
@@ -54,9 +57,23 @@ _RESERVED_OWNERS = {
     "orgs", "organizations", "pricing", "pulls", "search", "security", "settings", "site",
     "sponsors", "topics", "trending", "users", "join", "codespaces", "readme", "resources",
 }
+_GH_HOSTS = ("github.com", "www.github.com")
 _NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
-_GH_LINK_RE = re.compile(r"(?:https?://)?(?:www\.)?github\.com/[A-Za-z0-9_.\-/]+", re.IGNORECASE)
+_HREF_RE = re.compile(r"""href\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+# Sentence punctuation that may follow a link in prose (ASCII and full-width), plus markdown
+# emphasis / table-cell closers; never "\u2026".
+_LINK_TAIL = frozenset(".,;:!?*|~\u3002\uff0c\u3001\uff1b\uff1a\uff01\uff1f\uff09\u300d\u300f\u3011")
+# extract_repos tokenizer. Characters that can never appear in a URL (RFC 3986) and quotes end
+# a segment of a whitespace token; "](" ends a markdown link label.
+_HARD_DELIMS = frozenset("\"'<>`")
+# Leading openers stripped before deciding what a segment is (brackets, emphasis, table pipe).
+_OPENERS = "([{*|~\uff08\u300c\u300e\u3010"
+_TAIL = _LINK_TAIL | frozenset(")]}")
+# A segment containing any of these looks like part of a host/path/query; whatever follows it
+# in the same whitespace token belongs to that URL and is never a link of its own.
+_URLISH = frozenset("/.:@?#%&;,\\")
+_ATTR_RE = re.compile(r"[A-Za-z][A-Za-z0-9_:-]*=")
 
 HttpGet = Callable[[str, dict], tuple]
 
@@ -86,7 +103,7 @@ def normalize_repo(url_or_slug: str | None) -> str | None:
         if "://" not in s:
             s = "https://" + s
         parts = urllib.parse.urlsplit(s)
-        if (parts.hostname or "").lower() not in ("github.com", "www.github.com"):
+        if (parts.hostname or "").lower() not in _GH_HOSTS:
             return None
         s = parts.path
     s = s.split("#", 1)[0].split("?", 1)[0].strip("/")
@@ -104,13 +121,101 @@ def normalize_repo(url_or_slug: str | None) -> str | None:
 
 
 def extract_repos(text: str) -> list[str]:
-    """All distinct normalized repos linked from free text, in first-seen order."""
+    """All distinct normalized repos linked from free text, in first-seen order.
+
+    Text is split on whitespace into tokens, and a token into segments only at characters that
+    cannot be part of a URL (quotes, ``<``, ``>``, backtick) or at a markdown ``](``. A segment
+    containing ``://`` or starting with ``www.`` is one URL as a whole: it counts only when its
+    hostname is exactly github.com / www.github.com, and nothing inside it is looked at again. A
+    bare ``github.com/o/r`` counts only when its segment starts with it (after opening brackets).
+    Once a segment other than markup (openers, ``href=``) appears, the rest of the token is part
+    of it and contributes nothing (``example.com/"github.com/o/r`` is not a link), until a
+    markdown label's ``](``.
+    """
     seen: dict[str, None] = {}
-    for m in _GH_LINK_RE.finditer(text or ""):
-        r = normalize_repo(m.group(0).rstrip(".,;:"))
-        if r:
-            seen.setdefault(r, None)
+    for token in (text or "").split():
+        for seg in _segments(token):
+            r = _segment_repo(seg)
+            if r:
+                seen.setdefault(r, None)
     return list(seen)
+
+
+def _segments(token: str) -> list[str]:
+    """Segments of one whitespace token that may hold a link of their own (see extract_repos)."""
+    out: list[str] = []
+    tainted = False
+    seg_start = 0
+    i = 0
+    n = len(token)
+
+    def close(seg: str) -> None:
+        nonlocal tainted
+        if not tainted and seg:
+            out.append(seg)
+        if not _is_markup(seg):
+            tainted = True
+
+    while i < n:
+        ch = token[i]
+        if ch in _HARD_DELIMS:
+            close(token[seg_start:i])
+            seg_start = i = i + 1
+            continue
+        if token.startswith("](", i):
+            seg = token[seg_start:i]
+            # A markdown label "[...](": the target starts a fresh link. Inside a URL ("x.com/](")
+            # it is just more of that URL.
+            if not tainted and (seg.startswith("[") or not _is_urlish(seg)):
+                close(seg)
+                tainted = False
+                seg_start = i = i + 2  # the target starts right after "]("
+                continue
+        i += 1
+    close(token[seg_start:])
+    return out
+
+
+def _is_markup(seg: str) -> bool:
+    """Only markup may precede a link inside one token: nothing but openers or an HTML attribute
+    start (``href=``). Any other text (a word, a host, a path, a tag name: ``x>github.com/o/r``
+    may itself be a URL) means what follows is part of it."""
+    s = seg.lstrip(_OPENERS)
+    return not s or bool(_ATTR_RE.fullmatch(s))
+
+
+def _is_urlish(seg: str) -> bool:
+    return any(c in _URLISH for c in seg)
+
+
+def _segment_repo(seg: str) -> str | None:
+    s = seg.lstrip(_OPENERS)
+    low = s.lower()
+    # A URL is taken as a whole: normalize_repo accepts it only when the hostname is exactly
+    # github.com / www.github.com (a scheme-less one only when it starts with that host).
+    if "://" not in s and not low.startswith(("www.", "github.com/")):
+        return None
+    link = _strip_link_tail(s)
+    if not link:
+        return None
+    try:
+        r = normalize_repo(link)
+    except ValueError:  # urlsplit: malformed IPv6 host
+        return None
+    # "github.com/o/na.../tree/x": the ellipsis can also sit before a path or query.
+    return r if r and not r.endswith("...") else None
+
+
+def _strip_link_tail(link: str) -> str | None:
+    """Drop trailing sentence punctuation and closing brackets one char at a time; None when
+    what remains is a shortened link label ("github.com/o/long-na..." / "...na\u2026", also
+    before "!", ",", "\u3002", ")" ...). A repo name never contains a bracket."""
+    while True:
+        if link.endswith(("...", "\u2026")):
+            return None
+        if not link or link[-1] not in _TAIL:
+            return link
+        link = link[:-1]
 
 
 def _parse_dt(value: Any) -> datetime | None:
@@ -148,7 +253,8 @@ def _call(http_get: HttpGet, budget: Budget, kind: str, url: str, headers: dict 
 
 
 def _b64_text(payload: Any) -> str | None:
-    if not isinstance(payload, dict) or not payload.get("content"):
+    # An existing empty file has content "" and is a real (empty) text, not a missing one.
+    if not isinstance(payload, dict) or not isinstance(payload.get("content"), str):
         return None
     try:
         return base64.b64decode(payload["content"]).decode("utf-8", errors="replace")
@@ -197,6 +303,20 @@ def topic_search(
     start = end - timedelta(days=max(1, days))
     out: dict[str, RepoCandidate] = {}
 
+    def keep(topic: str, items: list, q: str, total: int, truncated: bool) -> None:
+        for item in items:
+            repo = normalize_repo(item.get("full_name"))
+            if not repo:
+                continue
+            if repo in out:
+                if topic not in out[repo].meta["topics"]:
+                    out[repo].meta["topics"].append(topic)
+                continue
+            meta = _repo_meta(item)
+            meta["repo_topics"] = meta.pop("topics")
+            meta.update({"topics": [topic], "query": q, "partition_total": total, "truncated": truncated})
+            out[repo] = RepoCandidate(repo, "topic", meta)
+
     def run(topic: str, lo: datetime, hi: datetime, depth: int) -> None:
         q = f"topic:{topic} created:{_iso(lo)}..{_iso(hi)} stars:>={min_stars}"
         page = 1
@@ -206,24 +326,18 @@ def topic_search(
         total = int(payload.get("total_count") or 0)
         if total > SEARCH_CAP and depth < max_depth and (hi - lo).total_seconds() > 2:
             mid = lo + (hi - lo) / 2
-            run(topic, lo, mid, depth + 1)
-            run(topic, mid, hi, depth + 1)
+            try:
+                run(topic, lo, mid, depth + 1)
+                run(topic, mid, hi, depth + 1)
+            finally:
+                # The parent page was already paid for: keep its repos even when the budget
+                # runs out inside the split (sub-window results, fetched first, take precedence).
+                keep(topic, payload.get("items") or [], q, total, True)
             return
         truncated = total > SEARCH_CAP
         while True:
             items = payload.get("items") or []
-            for item in items:
-                repo = normalize_repo(item.get("full_name"))
-                if not repo:
-                    continue
-                if repo in out:
-                    if topic not in out[repo].meta["topics"]:
-                        out[repo].meta["topics"].append(topic)
-                    continue
-                meta = _repo_meta(item)
-                meta["repo_topics"] = meta.pop("topics")
-                meta.update({"topics": [topic], "query": q, "partition_total": total, "truncated": truncated})
-                out[repo] = RepoCandidate(repo, "topic", meta)
+            keep(topic, items, q, total, truncated)
             page += 1
             if len(items) < per_page or page > max_pages or (page - 1) * per_page >= SEARCH_CAP:
                 return
@@ -295,10 +409,11 @@ def code_search_skill_md(
             for item in payload.get("items") or []:
                 repo = normalize_repo((item.get("repository") or {}).get("full_name"))
                 path = item.get("path") or ""
-                if not repo:
+                # code search's filename: qualifier is not an exact basename match
+                if not repo or not is_skill_md_path(path):
                     continue
                 cand = out.setdefault(repo, RepoCandidate(repo, "code_search", {"paths": []}))
-                if path and path not in cand.meta["paths"]:
+                if path not in cand.meta["paths"]:
                     cand.meta["paths"].append(path)
     except BudgetExhausted:
         pass
@@ -317,14 +432,17 @@ def _readme_links(http_get: HttpGet, budget: Budget, list_repo: str, now: dateti
     path = (payload or {}).get("path") or "README.md"
     until = _iso(now - timedelta(days=days))
     params = urllib.parse.urlencode({"path": path, "until": until, "per_page": "1"})
-    status, _, commits = _call(http_get, budget, "core", f"{GITHUB_API}/repos/{list_repo}/commits?{params}")
     old = None
-    if status == 200 and isinstance(commits, list) and commits and commits[0].get("sha"):
-        ref = urllib.parse.urlencode({"ref": commits[0]["sha"]})
-        url = f"{GITHUB_API}/repos/{list_repo}/contents/{urllib.parse.quote(path)}?{ref}"
-        status, _, old_payload = _call(http_get, budget, "core", url)
-        text = _b64_text(old_payload) if status == 200 else None
-        old = set(extract_repos(text)) if text is not None else None
+    try:
+        status, _, commits = _call(http_get, budget, "core", f"{GITHUB_API}/repos/{list_repo}/commits?{params}")
+        if status == 200 and isinstance(commits, list) and commits and commits[0].get("sha"):
+            ref = urllib.parse.urlencode({"ref": commits[0]["sha"]})
+            url = f"{GITHUB_API}/repos/{list_repo}/contents/{urllib.parse.quote(path)}?{ref}"
+            status, _, old_payload = _call(http_get, budget, "core", url)
+            text = _b64_text(old_payload) if status == 200 else None
+            old = set(extract_repos(text)) if text is not None else None
+    except BudgetExhausted:
+        old = None  # keep the links already fetched; without a baseline nothing is "new"
     return extract_repos(current), old
 
 
@@ -449,7 +567,10 @@ def hn_search(
             if status != 200 or not isinstance(payload, dict):
                 continue
             for hit in payload.get("hits") or []:
-                text = " ".join(str(hit.get(k) or "") for k in ("url", "story_text"))
+                # story_text is HTML with "/" escaped as &#x2F; and long link labels cut short,
+                # so repos come only from the story url and the href targets.
+                hrefs = _HREF_RE.findall(html.unescape(str(hit.get("story_text") or "")))
+                text = " ".join([str(hit.get("url") or ""), *hrefs])
                 points = int(hit.get("points") or 0)
                 for repo in extract_repos(text):
                     prev = out.get(repo)
@@ -511,18 +632,18 @@ def fetch_repo_signals_raw(
         created_at=_parse_dt(payload.get("created_at")),
         pushed_at=_parse_dt(payload.get("pushed_at")),
         fork_created_ats=[],
-        forks_truncated=False,
+        # Until the listing provably reached the cutoff (or its end), counts are lower bounds.
+        forks_truncated=True,
         commits_4w=None,
     )
     try:
         cutoff = now_ - timedelta(days=fork_days)
-        reached_cutoff = False
         for page in range(1, max_fork_pages + 1):
             params = urllib.parse.urlencode({"sort": "newest", "per_page": "100", "page": str(page)})
             status, _, forks = _call(http_get, budget, "core", f"{GITHUB_API}/repos/{norm}/forks?{params}")
             if status != 200 or not isinstance(forks, list):
-                reached_cutoff = True
-                break
+                break  # failed page: the list is incomplete, stays truncated
+            reached_cutoff = False
             for f in forks:
                 dt = _parse_dt(f.get("created_at")) if isinstance(f, dict) else None
                 if dt is None:
@@ -532,9 +653,8 @@ def fetch_repo_signals_raw(
                 else:
                     result["fork_created_ats"].append(dt)
             if reached_cutoff or len(forks) < 100:
-                reached_cutoff = True
+                result["forks_truncated"] = False
                 break
-        result["forks_truncated"] = not reached_cutoff
 
         status, _, part = _call(http_get, budget, "core", f"{GITHUB_API}/repos/{norm}/stats/participation")
         if status == 200 and isinstance(part, dict) and isinstance(part.get("all"), list):
@@ -550,21 +670,36 @@ def fetch_signals_for(
     repos: Iterable[str],
     *,
     now: datetime | None = None,
+    log: Callable[[str], None] | None = None,
+    progress_every: int = 25,
 ) -> tuple[dict[str, dict], list[tuple[str, str]]]:
     """Fetch raw signals for many repos; deleted/renamed/erroring repos are skipped and
-    recorded in the second return value as (repo, reason). Stops early on budget."""
+    recorded in the second return value as (repo, reason). Stops early on budget.
+    With ``log``, reports progress every ``progress_every`` repos and once at the end."""
     results: dict[str, dict] = {}
     skipped: list[tuple[str, str]] = []
+    repos = list(repos)
+    every = max(1, int(progress_every))
+    done = 0
+
+    def report(final: bool) -> None:
+        if log is not None and (final or done % every == 0):
+            log(f"[trends] signals {done}/{len(repos)} repo(s) (ok {len(results)}, skipped {len(skipped)})")
+
     for repo in repos:
         raw = fetch_repo_signals_raw(http_get, budget, repo, now=now)
+        done += 1
         if raw["ok"]:
             results[raw["repo"]] = raw
-            if raw["partial"]:
-                break
-            continue
-        skipped.append((raw["repo"], raw["reason"]))
-        if raw["reason"] == "budget":
+            stop = raw["partial"]
+        else:
+            skipped.append((raw["repo"], raw["reason"]))
+            stop = raw["reason"] == "budget"
+        if stop:
             break
+        if done < len(repos):
+            report(False)
+    report(True)
     return results, skipped
 
 
@@ -619,12 +754,14 @@ def default_http_get(token: str | None, *, timeout: int = 20) -> HttpGet:
         hdrs = {k: v for k, v in (headers or {}).items() if k.lower() not in ("user-agent", "authorization")}
         hdrs["User-Agent"] = USER_AGENT
         host = (urllib.parse.urlsplit(url).hostname or "").lower()
-        if token and host == "api.github.com":
-            hdrs["Authorization"] = f"Bearer {token}"
         cached = cache.get(url)
         if cached:
             hdrs["If-None-Match"] = cached[0]
         req = urllib.request.Request(url, headers=hdrs)
+        if token and host == "api.github.com":
+            # Unredirected: urllib does not copy it onto a redirect, so a 30x to another host
+            # never receives the token (a same-host redirect is retried without it).
+            req.add_unredirected_header("Authorization", f"Bearer {token}")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 body = resp.read()
@@ -638,7 +775,8 @@ def default_http_get(token: str | None, *, timeout: int = 20) -> HttpGet:
             except Exception:  # noqa: BLE001
                 body = b""
             return exc.code, dict(exc.headers.items()) if exc.headers else {}, body
-        except (urllib.error.URLError, TimeoutError, OSError):
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
+            # HTTPException covers IncompleteRead (body cut short) and other protocol errors.
             return 0, {}, b""
         etag = resp_headers.get("ETag") or resp_headers.get("etag")
         if status == 200 and etag:

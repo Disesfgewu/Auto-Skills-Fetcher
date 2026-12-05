@@ -153,6 +153,8 @@ class TrendStore:
         self.conn.commit()
 
     def top(self, label: str | None, limit: int) -> list[TrendScore]:
+        if limit <= 0:
+            return []
         order = _ORDER_BY.get(label, "hot")
         rows = self.conn.execute(
             "SELECT repo, hot, rising, labels_json, reason, evidence_json, estimated, scanned_at "

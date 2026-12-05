@@ -12,8 +12,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-import yaml
-
+from .config_schema import load_yaml_file, validate_bundles_config
 from .models import SkillRecord
 from .pack_manager import bundle_cache_dir, save_skill_bundle, save_yaml_config
 from .registry import SkillRegistry
@@ -75,15 +74,23 @@ def pending_cache_dir(db_path: str | Path, skill_id: str) -> Path:
 
 
 def load_bundles_doc(path: str | Path) -> dict[str, Any]:
+    """The whole bundles.yaml document, schema-validated (ValueError on any wrong type). A wrong
+    structure is never coerced to an empty one: callers save the document back. Only a missing
+    file is the empty default (the first save creates it); a path that exists but cannot be read
+    (a directory, no permission, bad YAML) is a ConfigReadError."""
     path = Path(path)
-    if not path.is_file():
+    try:
+        data = load_yaml_file(path)
+    except FileNotFoundError:
         return {"version": 1, "bundles": {}}
-    with path.open(encoding="utf-8") as fh:
-        data = yaml.safe_load(fh) or {}
-    if not isinstance(data, dict):
+    if data is None:
         data = {}
+    try:
+        validate_bundles_config(data)
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
     data.setdefault("version", 1)
-    if not isinstance(data.get("bundles"), dict):
+    if data.get("bundles") is None:
         data["bundles"] = {}
     return data
 
@@ -108,7 +115,7 @@ def pinned_hashes(bundles: Mapping[str, Any]) -> dict[str, set[str]]:
 def load_pinned_hashes(bundles_path: str | Path) -> dict[str, set[str]]:
     try:
         return pinned_hashes(load_bundles_doc(bundles_path)["bundles"])
-    except (OSError, yaml.YAMLError):
+    except (OSError, ValueError):  # best effort: a broken file pins nothing (ConfigReadError is a ValueError)
         return {}
 
 

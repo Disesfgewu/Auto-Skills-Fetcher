@@ -67,6 +67,8 @@ export interface Bundle {
   name: string;
   description: string;
   from_pack: string | null;
+  /** Set for builtin bundles (served by a module, tools only, no skills); these are read-only. */
+  builtin?: string | null;
   skills: BundleSkill[];
   token_estimate: number;
   collisions: Collision[];
@@ -86,6 +88,8 @@ export interface PlanResult {
   plan_id: string;
   diff?: DiffPayload;
   diffs?: DiffPayload;
+  /** Bundle plans: newly added skills from repos labeled suspicious (acknowledged by the user). */
+  suspicious?: { skill: string; repo: string; reason: string }[];
 }
 
 export interface BundlePlanBody {
@@ -93,6 +97,8 @@ export interface BundlePlanBody {
   skills: string[];
   description: string;
   etag: string;
+  /** Required (true) when a newly added skill comes from a repo the trend radar labeled suspicious. */
+  acknowledge_suspicious?: boolean;
 }
 
 export type AgentAction = 'install' | 'uninstall' | 'rollback';

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from auto_skills_fetcher.cli import main as cli_main
-from auto_skills_fetcher.crawler import build_partitioned_queries
+from auto_skills_fetcher.crawler import GitHubCrawler, build_partitioned_queries, is_skill_md_path
 from auto_skills_fetcher.matcher import recommend_replacements
 from auto_skills_fetcher.models import SkillRecord
 from auto_skills_fetcher.pack_manager import (
@@ -91,6 +91,24 @@ class TestAutoSkillsFetcher(unittest.TestCase):
         self.assertIn("SEC-001", rule_ids)
         self.assertIn("SEC-002", rule_ids)
         self.assertIn("SEC-003", rule_ids)
+
+    def test_skill_md_path_requires_exact_basename(self) -> None:
+        for good in ("SKILL.md", "a/SKILL.md", "skills/x/SKILL.md"):
+            self.assertTrue(is_skill_md_path(good), good)
+        for bad in ("docs/NOTSKILL.md", "my-SKILL.md", "SKILL.md.bak", "a/SKILL.md.bak", "skill.md",
+                    "a/skill.md", "SKILL.md/x.txt", "", "SKILL"):
+            self.assertFalse(is_skill_md_path(bad), bad)
+
+    def test_search_domain_keeps_only_exact_skill_md_hits(self) -> None:
+        class _Crawler(GitHubCrawler):
+            def _request_json(self, url, etag=None):
+                return 200, {"items": [
+                    {"path": p, "repository": {"full_name": "o/r"}}
+                    for p in ("docs/NOTSKILL.md", "my-SKILL.md", "SKILL.md.bak", "skill.md", "a/SKILL.md", "SKILL.md")
+                ]}, None
+
+        items = _Crawler(token="").search_domain("academic", {"keywords": ["x"]}, max_items=10)
+        self.assertEqual([i["path"] for i in items], ["a/SKILL.md", "SKILL.md"])
 
     def test_partitioned_crawler_queries(self) -> None:
         dom_cfg = self.sources_cfg["domain_queries"]["academic"]

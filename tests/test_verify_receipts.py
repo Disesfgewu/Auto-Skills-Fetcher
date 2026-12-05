@@ -72,6 +72,8 @@ class ReceiptsTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
+        (self.root / "tests").mkdir()  # the test file the recorded cases live in (AC-132)
+        (self.root / "tests" / "test_login.py").write_text("def test_ac_login_1():\n    pass\n")
 
     def tearDown(self) -> None:
         self._tmp.cleanup()

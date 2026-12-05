@@ -100,6 +100,10 @@ function AddToBundle({ trend, onClose }: { trend: TrendScore; onClose: () => voi
   const catalog = useLoad(() => api.catalog({}), []);
   const [picked, setPicked] = useState('');
   const [done, setDone] = useState<string | null>(null);
+  // Suspicious repos (star growth looks inflated) need an explicit acknowledgement before preview;
+  // the server refuses the plan without it as well.
+  const suspicious = trend.labels.includes('suspicious');
+  const [ack, setAck] = useState(false);
   const flow = usePlanFlow(() => {
     setDone(picked);
     bundles.reload();
@@ -108,7 +112,8 @@ function AddToBundle({ trend, onClose }: { trend: TrendScore; onClose: () => voi
   const repoSkills = useMemo(() => (catalog.data ?? []).filter((c) => c.repo === trend.repo), [catalog.data, trend.repo]);
   const usable = repoSkills.filter((c) => c.security_passed);
   const blocked = repoSkills.filter((c) => !c.security_passed);
-  const list = bundles.data?.bundles ?? [];
+  // Builtin bundles (e.g. verify) serve tools, not skills, and cannot take new skills.
+  const list = (bundles.data?.bundles ?? []).filter((b) => !b.builtin);
   const target: Bundle | undefined = list.find((b) => b.name === picked);
   const existing = new Set(target?.skills.map((s) => s.name) ?? []);
   const toAdd = usable.filter((c) => !existing.has(c.name)).map((c) => c.name);
@@ -120,6 +125,7 @@ function AddToBundle({ trend, onClose }: { trend: TrendScore; onClose: () => voi
       description: target.description,
       skills: [...target.skills.map((s) => s.name), ...toAdd],
       etag: target.etag ?? bundles.data.etag,
+      ...(suspicious ? { acknowledge_suspicious: ack } : {}),
     };
     flow.start(`把 ${trend.repo} 的 skill 加入「${target.name}」前確認變更`, () => api.bundlePlan(body), (id) => api.bundleApply(id));
   };
@@ -139,7 +145,7 @@ function AddToBundle({ trend, onClose }: { trend: TrendScore; onClose: () => voi
               {done ? '關閉' : '取消'}
             </button>
             {!done && usable.length > 0 && (
-              <button className="btn btn-primary" disabled={!target || toAdd.length === 0 || flow.busy} onClick={preview}>
+              <button className="btn btn-primary" disabled={!target || toAdd.length === 0 || flow.busy || (suspicious && !ack)} onClick={preview}>
                 預覽變更…
               </button>
             )}
@@ -162,6 +168,19 @@ function AddToBundle({ trend, onClose }: { trend: TrendScore; onClose: () => voi
         )}
         {!loading && !error && !done && repoSkills.length > 0 && (
           <>
+            {suspicious && (
+              <div className="callout callout-error" role="alert">
+                <span>
+                  <strong>⚠️ 此 repo 被標為可疑：{trend.reason || '（未提供理由）'}</strong>
+                  <br />
+                  star 成長模式異常，可能是灌星。加入前請先自行檢查 repo 內容。
+                  <label className="row" style={{ marginTop: 8, gap: 6 }}>
+                    <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} />
+                    <span>我了解此 repo 被標為可疑，仍要加入</span>
+                  </label>
+                </span>
+              </div>
+            )}
             <p className="muted small m0">
               目錄中有 {repoSkills.length} 個來自此 repo 的 skill
               {blocked.length > 0 && `，其中 ${blocked.length} 個未通過安全掃描，不會加入`}。選擇要加入的 bundle，下一步會先顯示變更預覽，確認後才寫入。

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import posixpath
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -15,6 +16,16 @@ from typing import Any
 GITHUB_API_BASE = "https://api.github.com"
 GITHUB_RAW_BASE = "https://raw.githubusercontent.com"
 ROOT_SKILL_SUBDIRS = ("scripts/", "references/", "examples/", "resources/", "assets/")
+SKILL_FILENAME = "SKILL.md"
+
+
+def is_skill_md_path(path: str) -> bool:
+    """True only when the path's basename is exactly ``SKILL.md`` (GitHub/agent-skills convention).
+
+    Look-alikes such as ``NOTSKILL.md``, ``my-SKILL.md``, ``SKILL.md.bak`` or lowercase
+    ``skill.md`` are not skills.
+    """
+    return posixpath.basename(str(path or "")) == SKILL_FILENAME
 
 
 @dataclass
@@ -277,6 +288,8 @@ class GitHubCrawler:
             for item in payload.get("items", []):
                 repo_full = item.get("repository", {}).get("full_name", "")
                 file_path = item.get("path", "")
+                if not is_skill_md_path(file_path):
+                    continue
                 key = f"{repo_full}/{file_path}"
                 if key in seen_keys:
                     continue
@@ -425,7 +438,7 @@ class GitHubCrawler:
         paths = [
             str(e.get("path"))
             for e in tree
-            if e.get("type") == "blob" and str(e.get("path") or "").endswith("SKILL.md")
+            if e.get("type") == "blob" and is_skill_md_path(str(e.get("path") or ""))
         ]
         if not paths:
             return []

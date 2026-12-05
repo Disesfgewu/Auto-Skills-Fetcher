@@ -132,6 +132,45 @@ class SelfcheckTest(_RepoCase):
         self.assertFalse(item["ok"])
         self.assertIn("assert", item["detail"])
 
+    def test_ac_verify_engine_84_deleted_assert_on_shared_line_detected(self) -> None:
+        text = TEST_CALC.replace("        assert add(0, 0) == 0\n",
+                                 "        assert add(0, 0) == 0; assert add(2, 2) == 4\n")
+        (self.root / "tests" / "test_calc.py").write_text(text)
+        _git(self.root, "commit", "-qam", "two asserts on one line")
+        (self.root / "tests" / "test_calc.py").write_text(
+            text.replace("; assert add(2, 2) == 4", ""))
+        item = self._item(self._check(), "weakening")
+        self.assertFalse(item["ok"])
+        self.assertIn("assert", item["detail"])
+
+    def test_ac_verify_engine_90_commented_or_quoted_assert_does_not_count(self) -> None:
+        text = TEST_CALC.replace("        assert add(0, 0) == 0\n",
+                                 "        assert add(0, 0) == 0; assert add(2, 2) == 4\n")
+        (self.root / "tests" / "test_calc.py").write_text(text)
+        _git(self.root, "commit", "-qam", "two asserts")
+        for weaker in ("        assert add(0, 0) == 0  # assert add(2, 2) == 4\n",
+                       "        assert add(0, 0) == 0; note = 'assert add(2, 2) == 4'\n"):
+            with self.subTest(weaker=weaker):
+                (self.root / "tests" / "test_calc.py").write_text(
+                    text.replace("        assert add(0, 0) == 0; assert add(2, 2) == 4\n", weaker))
+                item = self._item(self._check(), "weakening")
+                self.assertFalse(item["ok"], item["detail"])
+
+    def test_ac_verify_engine_91_assert_inside_multiline_string_does_not_count(self) -> None:
+        text = TEST_CALC.replace("        assert add(0, 0) == 0\n",
+                                 "        assert add(0, 0) == 0\n        assert add(2, 2) == 4\n")
+        (self.root / "tests" / "test_calc.py").write_text(text)
+        _git(self.root, "commit", "-qam", "two asserts")
+        weaker = text.replace("        assert add(2, 2) == 4\n",
+                              '        note = """\n        assert add(2, 2) == 4\n        """\n')
+        (self.root / "tests" / "test_calc.py").write_text(weaker)
+        item = self._item(self._check(), "weakening")
+        self.assertFalse(item["ok"], item["detail"])
+        # A real assertion moved into a helper call keeps the count: not weakening.
+        (self.root / "tests" / "test_calc.py").write_text(
+            text.replace("        assert add(2, 2) == 4\n", "        self.assertEqual(add(2, 2), 4)\n"))
+        self.assertTrue(self._item(self._check(), "weakening")["ok"])
+
     def test_weakening_detected_in_new_untracked_test_file(self) -> None:
         (self.root / "tests" / "test_new.py").write_text(
             "import pytest\n\n@pytest.mark.xfail\ndef test_x():\n    assert 1 == 2\n"

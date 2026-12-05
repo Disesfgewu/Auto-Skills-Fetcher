@@ -45,7 +45,7 @@ def delta(snaps: Sequence[Snapshot], field: str, days: float, now: datetime | No
     The latest snapshot is the current value; the value at ``now - days`` is
     linearly interpolated between the two snapshots bracketing it. Returns
     ``None`` (never 0) when there is no snapshot at or before ``now - days``
-    (cold start / not enough history).
+    (cold start / not enough history) or none after it (stale: nothing observed in the window).
     """
     if not snaps:
         return None
@@ -53,7 +53,8 @@ def delta(snaps: Sequence[Snapshot], field: str, days: float, now: datetime | No
     latest = ordered[-1]
     ref = _aware(now) if now is not None else _aware(latest.ts)
     target = ref - timedelta(days=days)
-    if _aware(ordered[0].ts) > target:
+    if _aware(ordered[0].ts) > target or _aware(latest.ts) <= target:
+        # no history that old, or nothing observed inside the window (stale data)
         return None
     before = None
     after = None
@@ -80,9 +81,7 @@ def fork_window_counts(fork_created_ats: Iterable[datetime], now: datetime) -> d
     now = _aware(now)
     d7 = d30 = 0
     for created in fork_created_ats:
-        age = now - _aware(created)
-        if age < timedelta(0):
-            age = timedelta(0)
+        age = now - _aware(created)  # a fork "from the future" (clock skew) is brand new
         if age <= timedelta(days=7):
             d7 += 1
         if age <= timedelta(days=30):
@@ -91,8 +90,12 @@ def fork_window_counts(fork_created_ats: Iterable[datetime], now: datetime) -> d
 
 
 def estimate_star_delta(forks_d: int, stars: int, forks: int) -> float:
-    """Estimated star delta = new forks in window × the repo's stars/forks ratio."""
-    return float(forks_d) * (float(stars) / max(int(forks), 1))
+    """Estimated star delta = new forks in window × the repo's stars/forks ratio.
+
+    Capped at the repo's total stars: ``forks_count`` can lag the fork listing (or forks get
+    deleted), making ``forks_d > forks`` and the raw estimate larger than the repo itself.
+    """
+    return min(float(forks_d) * (float(stars) / max(int(forks), 1)), float(stars))
 
 
 # ---------------------------------------------------------------------------

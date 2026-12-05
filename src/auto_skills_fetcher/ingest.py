@@ -6,7 +6,7 @@ CLI) can reuse it. Skills pinned in bundles.yaml are never overwritten (see ``pi
 
 from __future__ import annotations
 
-import urllib.error
+import http.client
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -122,7 +122,7 @@ def ingest_repo_skills(
         result["skills"].append(entry)
         try:
             raw_md, sha, extra_files = crawler.fetch_skill_bundle(repo, spath, ref=branch, max_files=20)
-        except (urllib.error.HTTPError, urllib.error.URLError) as exc:
+        except (OSError, http.client.HTTPException) as exc:  # URLError/HTTPError/timeouts/resets/truncated reads
             entry["status"] = "fetch_error"
             entry["error"] = str(exc)
             result["skipped"] += 1

@@ -162,7 +162,7 @@ export default function Bundles() {
                 >
                   <span className="cell-title">{b.name}</span>
                   <span className="cell-sub">
-                    {b.skills.length} 個 skill・{fmtNum(b.token_estimate)} token
+                    {b.builtin ? '內建工具 bundle' : `${b.skills.length} 個 skill・${fmtNum(b.token_estimate)} token`}
                     {b.collisions.length > 0 && <Badge tone="warn">衝突 {b.collisions.length}</Badge>}
                     {pending > 0 && <Badge tone="warn">待採用 {pending}</Badge>}
                   </span>
@@ -176,6 +176,17 @@ export default function Bundles() {
       <section className="split-right stack">
         {!draft ? (
           <Empty title="沒有選取 bundle">從左側選一個 bundle，或建立新的 bundle。</Empty>
+        ) : current?.builtin && !draft.isNew ? (
+          <div className="card stack">
+            <h3 className="m0">{current.name}</h3>
+            {current.description && <p>{current.description}</p>}
+            <div className="callout">
+              <div>
+                這是內建 bundle（模組 <code>{current.builtin}</code>），直接提供 MCP 工具、不含 skill，因此無法在這裡編輯。
+                可到 Agents 頁安裝，或到 Inspector 檢視它提供的工具。
+              </div>
+            </div>
+          </div>
         ) : (
           <>
             <div className="card stack">

@@ -141,6 +141,7 @@ export default function Inspector({ initialBundle }: { initialBundle: string }) 
   const [bundle, setBundle] = useState(initialBundle);
   const [openTool, setOpenTool] = useState<string | null>(null);
   const info = useLoad(() => (bundle ? api.inspector(bundle) : Promise.resolve(null)), [bundle]);
+  const builtin = !!bundles.data?.bundles.find((b) => b.name === bundle)?.builtin;
 
   useEffect(() => {
     if (!bundle && bundles.data?.bundles.length) setBundle(bundles.data.bundles[0].name);
@@ -196,7 +197,11 @@ export default function Inspector({ initialBundle }: { initialBundle: string }) 
                   </button>
                   {openTool === t.name && (
                     <div className="acc-body">
-                      <ToolCaller key={bundle + t.name} bundle={bundle} tool={t} />
+                      {builtin ? (
+                        <p className="muted small">內建 bundle 的工具會寫入專案（spec、claim、測試紀錄），這裡只列出、不提供試呼叫。</p>
+                      ) : (
+                        <ToolCaller key={bundle + t.name} bundle={bundle} tool={t} />
+                      )}
                     </div>
                   )}
                 </li>
