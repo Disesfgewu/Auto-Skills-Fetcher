@@ -1,0 +1,3 @@
+# skillpack-verify: verifier config and CI gate must be reviewed by the owner（擁有者取自 origin remote）
+/.verify/config.yaml @Disesfgewu
+/.github/workflows/verify.yml @Disesfgewu

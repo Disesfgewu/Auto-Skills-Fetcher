@@ -1,0 +1,41 @@
+# skillpack verify 設定（自動偵測，可自行修改；此檔列在 CODEOWNERS 中）
+# PYTHONPATH=src：乾淨 worktree 中必須匯入 worktree 自己的 src/，
+# 否則會匯入 editable install 指向的主 repo 原始碼（突變測試會失真）。
+test_command:
+- env
+- PYTHONPATH=src
+- python3
+- -m
+- pytest
+- -q
+- --junitxml=.verify/junit.xml
+- tests
+junit_path: .verify/junit.xml
+install_command: null
+test_globs:
+- tests/**
+- test_*.py
+- '*_test.py'
+impl_globs:
+- '**/*.py'
+ignore:
+- docs/**
+- '*.md'
+- .verify/**
+- specs/**
+- web/**
+- '**/web_dist/**'
+- extras/**
+- .archify/**
+- .agent-*/**
+lint_commands: []
+mutation:
+  threshold: 0.8
+  max_mutants: 30
+codex:
+  model: null
+  # 審查輪數上限；null＝不設上限，Codex 自動審查到通過為止。
+  max_rounds: null
+  # 【使用者】2026-12-01：Codex 只有 defect（目前實作確實有錯）才擋下；test-gap（測試可加強）
+  # 只記錄、在 verify status 顯示，不阻擋。設為 true 可恢復舊行為（test-gap 也擋下）。
+  block_on_test_gaps: false

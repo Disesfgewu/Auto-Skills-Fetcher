@@ -1,0 +1,6 @@
+version: 1
+bundles:
+  academic-research: { from_pack: academic-research, description: "Academic research skills (literature, experiments, statistics, writing)" }
+  project-mgmt: { from_pack: project-mgmt, description: "Project management skills" }
+  exec-secretary-deck: { from_pack: exec-secretary-deck, description: "Executive secretary and slide-deck skills" }
+  verify: { builtin: verify, description: "TDD+SDD verifier tools: spec_import, submit_claim, verify_red/green/selfcheck, request_review, verify_status" }

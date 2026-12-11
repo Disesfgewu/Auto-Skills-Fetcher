@@ -1,0 +1,29 @@
+# skillpack-verify: managed workflow (re-run `skillpack verify init` to refresh)
+# Re-runs the full suite in a clean worktree and checks that the committed
+# receipts (.verify/receipts) are intact, all-pass, reviewed and match HEAD.
+name: verify
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install skillpack verifier
+        env:
+          SKILLPACK_PIP_SPEC: "git+https://github.com/Disesfgewu/Auto-Skills-Fetcher.git"
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "$SKILLPACK_PIP_SPEC" pytest
+      - name: Install project (if it is a Python package)
+        run: |
+          if [ -f pyproject.toml ] || [ -f setup.py ]; then python -m pip install -e . || true; fi
+      - name: Verify gate
+        run: python -m auto_skills_fetcher.verify.cli_verify gate --mode ci
